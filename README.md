@@ -23,9 +23,18 @@
 
 所有查詢都帶試用公司（租戶）條件，無法跨公司讀取案件。
 
+## 第二步驟：登入與報價核准
+
+| 項目 | 實作 | 程式位置 |
+|---|---|---|
+| PIN 登入 | 人員 PIN 以 PBKDF2-SHA256 加鹽雜湊保存，不存明碼；登入身分綁定試用公司，切換公司即登出；登入成功與失敗都寫入異動紀錄 | `casemgr/auth.py`、`scripts/set_pin.py` |
+| 核准與加簽 | 待送核 →（業務主管）→ 已核准，或需加簽時 → 待加簽 →（總經理）→ 已核准；任一關退回需填原因，退回後須另建新版本重新送核 | `casemgr/quotes.py` |
+| 簽核防呆 | 只認人員名單中同公司且在職的身分；必須依序簽、不可跳關；角色要符合關卡；不可簽自己建立的報價；同一人不可重複簽；作廢、退回或已核准的版本不可再簽；同時簽核時以狀態條件更新避免錯亂 | `casemgr/quotes.py` |
+| 介面 | 側邊欄登入；「報價簽核」頁只列出輪到自己的報價；報價版本表顯示待簽關卡與簽核紀錄 | `app.py` |
+
 ### 留到下一步驟
 
-- 主管核准與總經理加簽流程（依人員名單與登入身分）、SMTP 測試寄信與寄送前重新查核
+- SMTP 測試寄信與寄送前重新查核（版本未作廢、已核准、仍在效期內）
 - DOCX 客戶報價單、主管週報、報價效期提醒排程
 - 白名單公式引擎（if、ceil、round、days_between）與 XLSX 設定匯入
 - 可疑外來指令偵測（R08）、DOCX／XLSX／EML 素材批次匯入
@@ -42,9 +51,17 @@ python -m venv .venv
 source .venv/bin/activate          # Windows：.venv\Scripts\activate
 pip install -r requirements.txt
 
-python scripts/seed_demo.py        # 建立示範資料（data/casemgr.db）
+python scripts/seed_demo.py        # 建立示範資料（data/casemgr.db），示範人員 PIN 皆為 1234
 streamlit run app.py               # 瀏覽器開啟 http://localhost:8501
 ```
+
+正式使用時，請逐一替人員設定 PIN（以隱藏輸入方式讀取）：
+
+```bash
+python scripts/set_pin.py nixi 主管B
+```
+
+第一步驟建立的舊資料庫開啟時會自動補上 `pin_hash` 欄位，但人員要先設定 PIN 才能登入。
 
 資料庫位置可用環境變數 `CASEMGR_DB` 指定，預設為 `data/casemgr.db`（已排除於 git）。
 
