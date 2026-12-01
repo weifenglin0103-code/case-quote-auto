@@ -43,3 +43,22 @@ def test_replay_outputs(tmp_path, monkeypatch):
     conn = sqlite3.connect(out / "replay.db")
     assert conn.execute("SELECT COUNT(*) FROM quotes q JOIN cases c ON c.id=q.case_id "
                         "WHERE c.case_no LIKE '%-2610-%'").fetchone()[0] == 0
+    # dryrun 只是預覽：不算寄出、不開始算追問期限
+    assert all(st == "未寄出（預覽）" and due is None for t in s["tenants"].values() for _, st, due in t["letters"])
+    # 資料都有、只差業務確認的是「線索」，缺資料的才是「待補資料」
+    rows = {r[2]: r[4] for r in wb["總覽"].iter_rows(min_row=2, values_only=True)}
+    assert rows["沐光科技"] == "線索" and rows["拓岳建設"] == "線索"
+    assert rows["暖丘寵物"] == "待補資料" and rows["北辰牙醫診所"] == "待補資料"
+    conn.close()
+
+    # 展示預演：沐光與森果的報價單（數字與試算說明算法一致；森果需總經理加簽）
+    spec = importlib.util.spec_from_file_location("demo_quotes_1014", ROOT / "scripts" / "demo_quotes_1014.py")
+    demo = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(demo)
+    res = {r["company"]: r for r in demo.run(out / "replay.db", out / "報價單")}
+    assert res["沐光科技"]["total"] == 265566 and res["沐光科技"]["quote_no"] == "Q-NX-261014-01"
+    assert res["森果生活"]["total"] == 19420632 and len(res["森果生活"]["approvals"]) == 2
+    from docx import Document
+    doc = Document(out / "報價單" / res["沐光科技"]["file"])
+    text = "\n".join(c.text for t in doc.tables for row in t.rows for c in row.cells)
+    assert "265,566" in text and "215,907" not in text and "158,075" not in text

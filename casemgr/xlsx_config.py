@@ -135,9 +135,47 @@ def validate_and_save(content: bytes, filename: str, config_dir: Path = CONFIG_D
     ind = industry_from_dict(d, filename)
     folder = config_dir / "industries"
     target = folder / Path(filename).name
+    for other in sorted(folder.glob("*.xlsx")):
+        if other.name == target.name or other.name.startswith("~$"):
+            continue
+        if _industry_name(load_workbook(other, read_only=True), other.stem) == ind.name:
+            raise ValueError(f"已經有「{ind.name}」的設定檔 {other.name}。要更新請用相同檔名上傳以取代；"
+                             "同一產業不能有兩份設定檔")
     if target.exists():
         hist = folder / "history"
         hist.mkdir(exist_ok=True)
         (hist / f"{target.stem}-{datetime.now():%Y%m%d-%H%M%S}.xlsx").write_bytes(target.read_bytes())
     target.write_bytes(content)
     return ind, target
+
+
+def validate_and_save_tenants(content: bytes, industries: set[str], config_dir: Path = CONFIG_DIR) -> tuple[list, Path]:
+    """上傳「試用客戶設定.xlsx」：讀得懂、每家的產業都有設定檔才寫入；舊檔先備份到 history/。"""
+    import tempfile
+
+    from .config import load_tenants_xlsx
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / "試用客戶設定.xlsx"
+        p.write_bytes(content)
+        try:
+            tenants = load_tenants_xlsx(p)
+        except KeyError as exc:
+            raise ValueError(f"試用客戶設定缺少分頁或欄位：{exc}") from exc
+    if not tenants:
+        raise ValueError("試用客戶設定沒有任何客戶")
+    codes = [t["code"] for t in tenants]
+    if len(codes) != len(set(codes)):
+        raise ValueError("客戶代碼重複")
+    for t in tenants:
+        if t["industry"] not in industries:
+            raise ValueError(f"{t['name']} 的產業「{t['industry']}」沒有設定檔，請先上傳產業設定檔")
+        for s in t["staff"]:
+            if s["role"] not in ("業務", "業務主管", "總經理"):
+                raise ValueError(f"{t['name']} {s['name']} 的職務「{s['role']}」不認得（業務／業務主管／總經理）")
+    target = config_dir / "試用客戶設定.xlsx"
+    if target.exists():
+        hist = config_dir / "history"
+        hist.mkdir(exist_ok=True)
+        (hist / f"試用客戶設定-{datetime.now():%Y%m%d-%H%M%S}.xlsx").write_bytes(target.read_bytes())
+    target.write_bytes(content)
+    return tenants, target

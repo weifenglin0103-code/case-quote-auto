@@ -1,7 +1,8 @@
 """寄信與寄送佇列。
 
 模式（環境變數 MAIL_MODE）：
-- dryrun（預設）：不連 SMTP，把信存成 .eml 到 MAIL_OUTBOX_DIR，方便展示與檢查。
+- dryrun（預設）：不連 SMTP，把信存成 .eml 到 MAIL_OUTBOX_DIR 供預覽。狀態記為「未寄出（預覽）」，
+  不算寄出：報價不會變成已寄出、補件信不會開始算追問期限；之後設定好信箱仍可正式寄出。
 - test：經 SMTP 實際投遞，但收件與副本一律改寄到 MAIL_TEST_TO 許可測試地址，原收件人寫在信件標頭。
 - live：寄給真正的登記窗口。試辦期間不要使用。
 
@@ -65,6 +66,9 @@ class Attachment:
         return hashlib.sha256(self.content).hexdigest()
 
 
+PREVIEW = "未寄出（預覽）"
+
+
 class SendUncertain(Exception):
     """已送出請求但不知道對方是否收到。"""
 
@@ -95,7 +99,7 @@ def send_mail(conn, settings: MailSettings, *, tenant_id: int, case_id: Optional
               doc_version: str, to: list[str], cc: list[str], subject: str, body: str, actor: str,
               attachment: Optional[Attachment] = None,
               precheck: Optional[Callable[[], list[str]]] = None) -> dict:
-    """回傳 {"status": 已寄出／已寄過／失敗／結果不明, ...}。"""
+    """回傳 {"status": 已寄出／已寄過／失敗／結果不明／未寄出（預覽）, ...}。"""
     settings.check()
     if not to or not all(to):
         raise CaseError("沒有收件地址，不可寄信")
@@ -138,7 +142,7 @@ def send_mail(conn, settings: MailSettings, *, tenant_id: int, case_id: Optional
             "INSERT INTO outbox (tenant_id, case_id, dedup_key, send_type, doc_version, to_addr, cc_addr,"
             " delivered_to, subject, attachment_sha256, actor, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,'寄送中')", fields)
         oid = cur.lastrowid
-    else:  # 上次明確失敗，可重試
+    else:  # 上次明確失敗或只是預覽，可重寄
         oid = prev["id"]
         conn.execute("UPDATE outbox SET to_addr=?, cc_addr=?, delivered_to=?, subject=?, attachment_sha256=?,"
                      " actor=?, status='寄送中', error=NULL, at=datetime('now') WHERE id=?",
@@ -147,7 +151,7 @@ def send_mail(conn, settings: MailSettings, *, tenant_id: int, case_id: Optional
 
     try:
         _deliver(settings, msg, delivered, key)
-        status, err = "已寄出", None
+        status, err = (PREVIEW, None) if settings.mode == "dryrun" else ("已寄出", None)
     except SendUncertain as exc:
         status, err = "結果不明", str(exc)
     except Exception as exc:  # noqa: BLE001

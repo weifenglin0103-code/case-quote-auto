@@ -2,7 +2,8 @@
 
 做的事（每一步都用系統本身的功能，與在畫面上操作相同）：
 1. 三家各匯入案件追蹤表（歷史案件、歷史報價、追問）與訪談素材 zip（雜信隔離、轉寄去重）
-2. 依 replay/新案候選_1014.json 把素材歸到 12 筆新案，填入逐句抄錄的候選值（附原句）
+2. 匯入業務擷取的候選值檔 replay/新案候選_1014.json（每個值附原句）：系統把素材歸到 12 筆新案、
+   依來源優先排序、標出衝突與約數、列缺漏（欄位擷取是人工，比對與整理由系統做）
 3. 產出「新案整理結果.xlsx」：每案每欄的建議值、衝突、約數、缺漏、來源與原句；以及用建議值算的試算草稿
 4. 資料不足且有登記信箱的案子寄出補件信（預設 dryrun 存 .eml；設定 MAIL_MODE=test 等環境變數即實際寄到自己的測試信箱）
 5. 產出並寄出 10/8–10/14 主管週報
@@ -35,7 +36,8 @@ from casemgr.config import load_config  # noqa: E402
 from casemgr.costing import compute_items  # noqa: E402
 from casemgr.db import connect  # noqa: E402
 from casemgr.history import import_history, load_mapping  # noqa: E402
-from casemgr.ingest import assign_source, ingest_zip, unassigned_sources  # noqa: E402
+from casemgr.extraction import import_candidates  # noqa: E402
+from casemgr.ingest import ingest_zip, unassigned_sources  # noqa: E402
 from casemgr.mailer import MailSettings  # noqa: E402
 from casemgr.pricing import PricingError, budget_position, calculate_quote, required_approvals  # noqa: E402
 from casemgr.report import render_report_html, send_weekly_report, weekly_report  # noqa: E402
@@ -60,7 +62,8 @@ def build(out: Path, zip_path: Path, tracking_path: Path, candidates_path: Path)
     cfg = load_config()
     conn = connect(str(out / "replay.db"))
     C.seed_tenants(conn, cfg)
-    os.environ.setdefault("MAIL_OUTBOX_DIR", str(out / "寄出信件"))
+    mode = os.environ.get("MAIL_MODE", "dryrun")
+    os.environ.setdefault("MAIL_OUTBOX_DIR", str(out / ("信件預覽_未寄出" if mode == "dryrun" else "寄出信件")))
     mail = MailSettings.from_env()
     plan = json.loads(candidates_path.read_text(encoding="utf-8"))["tenants"]
     zipped, tracking = zip_path.read_bytes(), tracking_path.read_bytes()
@@ -82,26 +85,8 @@ def build(out: Path, zip_path: Path, tracking_path: Path, candidates_path: Path)
         ws.append(["案號", "客戶", "欄位", "必填", "狀態", "建議值", "約數", "來源", "來源日期", "原句", "其他來源的值", "說明"])
         tsum = {"history": hist, "files": files, "cases": [], "letters": []}
 
-        for spec in plan.get(code, []):
-            m = C.find_or_create_case(conn, tid, spec["company"], spec.get("email"),
-                                      date.fromisoformat(spec["first_contact"]), ACTOR)
-            cid = m.case_id
-            note = spec.get("review_note")
-            conn.execute("UPDATE cases SET owner=?, needs_review=?, review_note=COALESCE(?, review_note) WHERE id=?",
-                         (spec["owner"], int(bool(note) or m.needs_review), note, cid))
-            conn.commit()
-            for src in spec["sources"]:
-                row = conn.execute("SELECT id, case_id FROM sources WHERE tenant_id=? AND ref LIKE ? AND duplicate_of IS NULL",
-                                   (tid, "%" + src["file"])).fetchone()
-                if row is None:
-                    raise SystemExit(f"找不到素材 {src['file']}")
-                if row["case_id"] != cid:
-                    assign_source(conn, tid, row["id"], ACTOR, case_id=cid)
-                said = date.fromisoformat(conn.execute("SELECT received_on FROM sources WHERE id=?",
-                                                       (row["id"],)).fetchone()[0])
-                for cand in src["candidates"]:
-                    C.add_candidate(conn, tid, cid, row["id"], cand["field"], cand["value"], said,
-                                    cand.get("quote", ""), bool(cand.get("approximate")))
+        for r_ in import_candidates(conn, cfg, tid, plan.get(code, []), ACTOR):
+            cid = r_["case_id"]
             case = C.get_case(conn, tid, cid)
             views = C.field_views(conn, cfg, tid, cid)
             for v in views:
@@ -140,7 +125,7 @@ def build(out: Path, zip_path: Path, tracking_path: Path, candidates_path: Path)
             if not case["contact_email"]:
                 nxt = "沒有登記信箱：電話補齊資料與信箱（電話待辦）"
             elif need or approx:
-                nxt = "已寄補件信，等客戶回覆；同時業務確認其餘欄位"
+                nxt = "寄補件信（缺漏與約數一次列齊），等客戶回覆；同時業務確認其餘欄位"
             else:
                 nxt = "業務逐欄確認後進入提案、建立報價並送主管核准"
             if case["needs_review"]:
@@ -194,7 +179,7 @@ def main():
         for c in t["cases"]:
             print(f"  {c['case_no']} {c['company']}：待補 {c['need'] or '無'}；試算草稿 {c['draft']}")
         for no, st, due in t["letters"]:
-            print(f"  補件信 {no}：{st}，追問期限 {due}")
+            print(f"  補件信 {no}：{st}" + (f"，追問期限 {due}" if due else "（dryrun 未寄出，未開始算追問期限）"))
         print(f"  週報：新進 {t['report']['new']} 件、待辦 {t['report']['todos']} 筆，{t['weekly']}")
     print(f"\n輸出在 {a.out}")
 

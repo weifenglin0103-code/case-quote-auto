@@ -33,7 +33,9 @@ def make_backup(db_path: str | Path, config_dir: Path = CONFIG_DIR) -> bytes:
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.write(snap, "casemgr.db")
             files = []
-            for p in sorted(config_dir.rglob("*.json")):
+            for p in sorted(list(config_dir.rglob("*.json")) + list(config_dir.rglob("*.xlsx"))):
+                if p.name.startswith("~$"):
+                    continue
                 arc = "config/" + p.relative_to(config_dir).as_posix()
                 z.write(p, arc)
                 files.append(arc)
@@ -67,7 +69,7 @@ def restore_backup(content: bytes, db_path: str | Path, config_dir: Path = CONFI
             db_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(Path(tmp) / "casemgr.db", db_path)
         for n in names:
-            if n.startswith("config/") and n.endswith(".json"):
+            if n.startswith("config/") and n.endswith((".json", ".xlsx")):
                 target = config_dir / Path(n).relative_to("config")
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(z.read(n))

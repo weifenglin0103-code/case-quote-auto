@@ -1,7 +1,9 @@
 """設定或重設人員登入 PIN（以雜湊保存，不存明碼）。
 
 用法：python scripts/set_pin.py <試用公司代碼> <人員姓名> [資料庫路徑]
-例如：python scripts/set_pin.py nixi 王小明
+例如：python scripts/set_pin.py NX 江映彤
+      python scripts/set_pin.py --hash        只印出 PIN 雜湊（雲端部署貼到 Streamlit secrets 的 [pins]
+                                              或 CASEMGR_ADMIN_PIN_HASH，不碰資料庫）
 PIN 以隱藏輸入方式讀取，不會留在命令列紀錄中。
 """
 import getpass
@@ -18,6 +20,17 @@ from casemgr.db import connect  # noqa: E402
 
 
 def main() -> int:
+    if sys.argv[1:2] == ["--hash"]:
+        from casemgr.auth import MIN_PIN_LEN, hash_pin
+        pin = getpass.getpass("PIN：")
+        if pin != getpass.getpass("再輸入一次："):
+            print("兩次輸入不一致")
+            return 1
+        if len(pin) < MIN_PIN_LEN or not pin.isdigit():
+            print(f"PIN 需為至少 {MIN_PIN_LEN} 位數字")
+            return 1
+        print(hash_pin(pin))
+        return 0
     if len(sys.argv) < 3:
         print(__doc__)
         return 2

@@ -44,3 +44,23 @@ def test_authenticate(conn):
     kinds = [r["kind"] for r in conn.execute("SELECT kind FROM events")]
     assert "登入成功" in kinds and "登入失敗" in kinds
     assert all("1234" not in (r["detail"] or "") for r in conn.execute("SELECT detail FROM events"))
+
+
+def test_lockout_after_repeated_failures(conn):
+    t = tid(conn, "nixi")
+    A.set_pin(conn, t, "主管B", "1234")
+    for _ in range(A.MAX_FAILS):
+        assert A.authenticate(conn, t, "主管B", "9999") is None
+    assert A.is_locked(conn, t, "主管B")
+    assert A.authenticate(conn, t, "主管B", "1234") is None       # 鎖定期間正確 PIN 也不放行
+    conn.execute("UPDATE events SET at=datetime('now','-1 hour') WHERE actor='主管B'")
+    assert A.authenticate(conn, t, "主管B", "1234")["name"] == "主管B"
+
+
+def test_pin_hashes_from_secrets(conn):
+    t = tid(conn, "nixi")
+    code = conn.execute("SELECT code FROM tenants WHERE id=?", (t,)).fetchone()["code"]
+    h = A.hash_pin("2468", iterations=1000)
+    assert A.apply_pin_hashes(conn, {f"{code}.主管B": h, f"{code}.業務B": "2468"}) == 1   # 明碼不接受
+    assert A.authenticate(conn, t, "主管B", "2468")["role"] == "業務主管"
+    assert A.authenticate(conn, t, "業務B", "2468") is None

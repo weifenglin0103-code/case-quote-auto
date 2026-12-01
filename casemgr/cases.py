@@ -53,9 +53,17 @@ def seed_tenants(conn: sqlite3.Connection, cfg: Config) -> None:
         conn.execute("INSERT OR IGNORE INTO tenants (code, name, industry) VALUES (?,?,?)",
                      (t["code"], t["name"], t["industry"]))
         tid = conn.execute("SELECT id FROM tenants WHERE code=?", (t["code"],)).fetchone()["id"]
+        names = []
         for s in t.get("staff", []):
             conn.execute("INSERT OR IGNORE INTO staff (tenant_id, name, role, email) VALUES (?,?,?,?)",
                          (tid, s["name"], s["role"], s.get("email")))
+            # 人員名單以試用客戶設定為準：職務、信箱更新，重新列入的人恢復在職（逐字稿 [06:22]）
+            conn.execute("UPDATE staff SET role=?, email=?, active=1 WHERE tenant_id=? AND name=?",
+                         (s["role"], s.get("email"), tid, s["name"]))
+            names.append(s["name"])
+        if names:  # 名單上已移除的人改為離職，不能再登入或核准
+            conn.execute(f"UPDATE staff SET active=0 WHERE tenant_id=? AND name NOT IN ({','.join('?' * len(names))})",
+                         (tid, *names))
     conn.commit()
 
 
@@ -309,12 +317,14 @@ def missing_items(conn, cfg: Config, tenant_id: int, case_id: int) -> list[dict]
 
 
 def lead_status(conn, cfg: Config, tenant_id: int, case_id: int) -> tuple[str, list[str]]:
-    """逐字稿 [03:13]：窗口、預計啟動日、預算三樣都有才算「線索」，少一樣或設定檔必填沒填就是「待補資料」。"""
+    """逐字稿 [03:13]：窗口、預計啟動日、預算三樣都有、設定檔必填也都有值，才算「線索」；
+    少一樣就是「待補資料」，要去問客戶。資料都有、只是業務還沒逐欄確認的不算待補資料，
+    但仍要確認後才能試算與進入提案（[03:35]，見 advance_stage）。回傳（狀態, 缺的三要素）。"""
     tenant = get_tenant(conn, tenant_id)
     lead_codes = {f.code for f in cfg.lead_fields(tenant["industry"])}
-    miss = missing_items(conn, cfg, tenant_id, case_id)
-    lead_miss = [m["label"] for m in miss if m["code"] in lead_codes]
-    return ("待補資料" if miss else "線索"), lead_miss
+    need = [m for m in missing_items(conn, cfg, tenant_id, case_id) if m["status"] == "待補"]
+    lead_miss = [m["label"] for m in need if m["code"] in lead_codes]
+    return ("待補資料" if need else "線索"), lead_miss
 
 
 def _show(v: Any) -> str:

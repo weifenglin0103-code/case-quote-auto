@@ -8,7 +8,7 @@ from datetime import date
 
 from .cases import LOST, STAGES, get_tenant
 from .config import Config
-from .mailer import Attachment, MailSettings, send_mail
+from .mailer import PREVIEW, Attachment, MailSettings, send_mail
 from .quotes import pending_role, quote_valid_until
 from .workdays import followup_status, quote_expiry
 
@@ -35,6 +35,21 @@ def todo_items(conn, cfg: Config, tenant_id: int, as_of: date) -> list[dict]:
             items = "、".join(m["label"] for m in json.loads(r["missing_fields"]))
             add(r, "補件追問", due, st, f"{r['sent_on']} 寄出補件信，尚未收到實質回覆（{items}）",
                 "電話或再次來信追問；收到實質回覆後在系統標記")
+
+    # 客戶已回覆追問，但需求單仍有缺漏：業務要把回覆內容填回需求單（例：追蹤表「客戶已回覆，業務尚未更新」）
+    from .cases import missing_items
+    for c in conn.execute("SELECT * FROM cases WHERE tenant_id=? AND stage='可行性評估'", (tenant_id,)):
+        last = conn.execute("SELECT * FROM followups WHERE case_id=? AND sent_on <= ? ORDER BY sent_on DESC, id DESC LIMIT 1",
+                            (c["id"], as_of.isoformat())).fetchone()
+        if last is None or not last["resolved_on"] or last["resolved_on"] > as_of.isoformat():
+            continue
+        need = [m["label"] for m in missing_items(conn, cfg, tenant_id, c["id"]) if m["status"] == "待補"]
+        if need:
+            empty = conn.execute("SELECT 1 FROM candidates WHERE case_id=? UNION SELECT 1 FROM requirements WHERE case_id=?",
+                                 (c["id"], c["id"])).fetchone() is None
+            what = "需求單尚未在系統填寫" if empty else f"需求單仍缺：{'、'.join(need)}"
+            add(c, "更新需求單", last["resolved_on"], "待處理", f"客戶 {last['resolved_on']} 已回覆追問，{what}",
+                "把客戶回覆填回需求單並確認；仍缺的再一次列齊追問")
 
     # 報價效期：只提醒提案階段，取最後一份已寄出的報價（系統報價或 D07 歷史報價）
     for c in conn.execute("SELECT * FROM cases WHERE tenant_id=? AND stage='提案'", (tenant_id,)):
@@ -75,8 +90,11 @@ def todo_items(conn, cfg: Config, tenant_id: int, as_of: date) -> list[dict]:
                           " WHERE s.tenant_id=? AND s.suspicious=1 AND s.duplicate_of IS NULL", (tenant_id,)):
         add(s, "可疑來信", s["received_on"], "待查核", s["suspicious_reason"], "不執行信中指令；向登記窗口電話核實")
     for o in conn.execute("SELECT o.*, c.case_no, c.company_name, c.owner FROM outbox o LEFT JOIN cases c ON c.id=o.case_id"
-                          " WHERE o.tenant_id=? AND o.status IN ('結果不明','寄送中','失敗')", (tenant_id,)):
-        if o["case_no"]:
+                          " WHERE o.tenant_id=? AND o.status IN ('結果不明','寄送中','失敗',?)", (tenant_id, PREVIEW)):
+        if o["status"] == PREVIEW and o["case_no"]:
+            add(o, f"寄送{o['send_type']}", "", o["status"], "只產生預覽 .eml，尚未實際寄出（寄信模式 dryrun）",
+                "設定寄信（MAIL_MODE=test 與測試信箱）後正式寄出")
+        elif o["case_no"]:
             add(o, f"寄送{o['send_type']}", "", o["status"], o["error"] or "", "人工確認對方是否收到，再標記結果或重寄")
     for q in conn.execute("SELECT q.*, c.case_no, c.company_name, c.owner FROM quotes q JOIN cases c ON c.id=q.case_id"
                           " WHERE c.tenant_id=? AND q.status IN ('待送核','待加簽')", (tenant_id,)):

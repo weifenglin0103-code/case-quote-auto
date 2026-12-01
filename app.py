@@ -8,17 +8,18 @@ import pandas as pd
 import streamlit as st
 
 from casemgr import cases as C
-from casemgr.auth import authenticate
+from casemgr.auth import apply_pin_hashes, authenticate, is_locked, verify_admin
 from casemgr.config import CONFIG_DIR, load_config, pending_items
 from casemgr.db import connect
 from casemgr.pricing import PricingError, budget_position, calculate_quote, required_approvals
 from casemgr.backup import make_backup
 from casemgr.costing import case_items, case_scope, confirmed_values, item_descriptions
 from casemgr.history import FIELDS as HIST_FIELDS, import_history, load_mapping, mark_anomaly_fixed, read_sheet, save_mapping
+from casemgr.extraction import import_candidates
 from casemgr.ingest import assign_source, ingest_file, ingest_zip, unassigned_sources
-from casemgr.xlsx_config import validate_and_save
+from casemgr.xlsx_config import validate_and_save, validate_and_save_tenants
 from casemgr.documents import build_quote_docx, customer_quote_data
-from casemgr.mailer import MailSettings
+from casemgr.mailer import PREVIEW, MailSettings
 from casemgr.quotes import approve_quote, pending_role, save_quote_version, sendable_problems
 from casemgr.report import render_report_html, send_weekly_report, todo_items, weekly_report
 from casemgr.workflow import resolve_uncertain, send_followup, send_quote
@@ -27,10 +28,23 @@ st.set_page_config(page_title="業務案件管理", layout="wide")
 CFG = load_config(Path(os.environ["CASEMGR_CONFIG"])) if os.environ.get("CASEMGR_CONFIG") else load_config()
 
 
+def _secret(key, default=None):
+    """先讀環境變數，再讀 Streamlit secrets（雲端部署）；沒有 secrets 檔也不會出錯。"""
+    if os.environ.get(key):
+        return os.environ[key]
+    try:
+        return st.secrets.get(key, default)
+    except Exception:  # noqa: BLE001
+        return default
+
+
 @st.cache_resource
 def get_conn():
     conn = connect(os.environ.get("CASEMGR_DB", "data/casemgr.db"))
     C.seed_tenants(conn, CFG)
+    pins = _secret("pins")
+    if pins:
+        apply_pin_hashes(conn, dict(pins))
     return conn
 
 
@@ -47,12 +61,12 @@ staff = [dict(r) for r in conn.execute("SELECT name, role FROM staff WHERE tenan
 # ---------- PIN 登入：核准與寄送只認登入身分 ----------
 user = st.session_state.get("user")
 if user and user["tenant_id"] != TID:
-    st.session_state.pop("user"); user = None
+    st.session_state.pop("user"); st.session_state.pop("admin", None); user = None
 if user:
     st.sidebar.success(f"已登入：{user['name']}／{user['role']}")
     if st.sidebar.button("登出"):
         C.log_event(conn, TID, None, "登出", user["name"]); conn.commit()
-        st.session_state.pop("user"); st.rerun()
+        st.session_state.pop("user"); st.session_state.pop("admin", None); st.rerun()
 elif staff:
     with st.sidebar.form("login"):
         who = st.selectbox("人員", [s["name"] for s in staff])
@@ -61,12 +75,20 @@ elif staff:
             u = authenticate(conn, TID, who, pin)
             if u:
                 st.session_state["user"] = u; st.rerun()
+            elif is_locked(conn, TID, who):
+                st.error("連續輸錯次數過多，請 15 分鐘後再試。")
             else:
                 st.error("登入失敗（人員或 PIN 不正確，或尚未設定 PIN）")
 else:
     st.sidebar.warning("此公司沒有人員名單，暫時無法登入與核准報價。請在 config/試用客戶設定.xlsx 的「人員」分頁填入。")
+if not user:
+    # 所有功能都要先登入：只看得到自己公司的資料，所有操作都記在登入者名下（建立者、確認者、核准者）
+    st.header("業務案件管理")
+    st.info("請先在左側選擇試用公司，並以人員名單中的姓名與 PIN 登入。PIN 由管理者用 scripts/set_pin.py 設定。")
+    st.stop()
 me = user
-ACTOR = user["name"] if user else "未登入使用者"
+ACTOR = user["name"]
+ADMIN_HASH = _secret("CASEMGR_ADMIN_PIN_HASH")
 PENDING = pending_items(CFG)
 if PENDING:
     st.sidebar.info(f"有 {len(PENDING)} 項待提供事項，詳見「設定管理」。")
@@ -221,6 +243,8 @@ elif page == "需求確認與補件":
                 r = send_followup(conn, CFG, MAIL, TID, case["id"], sent_on, ACTOR)
                 if r["status"] == "已寄出":
                     st.success(f"已寄出（投遞：{', '.join(r['delivered_to'])}），追問期限 {r['due_on']}")
+                elif r["status"] == PREVIEW:
+                    st.warning("寄信模式是 dryrun：只存成 .eml 預覽，尚未實際寄出，也還沒開始算追問期限。")
                 elif r["status"] == "已寄過":
                     st.info(r["note"])
                 else:
@@ -364,7 +388,10 @@ elif page == "核准與寄送":
                 elif st.button("寄出報價", key=f"s{q['id']}"):
                     try:
                         r = send_quote(conn, CFG, MAIL, TID, q["id"], today, ACTOR)
-                        (st.success if r["status"] in ("已寄出", "已寄過") else st.error)(f"寄送結果：{r['status']} {r.get('error') or ''}")
+                        if r["status"] == PREVIEW:
+                            st.warning("寄信模式是 dryrun：只存成 .eml 預覽，報價尚未寄出，狀態維持已核准。")
+                        else:
+                            (st.success if r["status"] in ("已寄出", "已寄過") else st.error)(f"寄送結果：{r['status']} {r.get('error') or ''}")
                     except C.CaseError as e:
                         st.error(str(e))
     st.subheader("寄送紀錄")
@@ -423,6 +450,21 @@ elif page == "素材匯入":
             except C.CaseError as e:
                 st.error(str(e))
     st.caption("歸案後，到「需求確認與補件」或「新增來源」把信中的需求填成欄位候選值。")
+    st.subheader("匯入擷取候選值檔（JSON）")
+    st.caption("欄位由業務從素材擷取（每個值附原句），系統負責歸案、依來源優先排序、標出衝突與約數、列缺漏與補件信。"
+               "匯入後仍要在「需求確認與補件」逐欄確認才能試算。格式見 replay/新案候選_1014.json。")
+    cand_file = st.file_uploader("候選值檔", type=["json"], key="cand_up")
+    if cand_file is not None and st.button("匯入候選值"):
+        try:
+            plan = json.loads(cand_file.getvalue().decode("utf-8-sig")).get("tenants", {})
+            specs = plan.get(tenant["code"], [])
+            if not specs:
+                st.warning(f"檔案裡沒有 {tenant['code']}（{tenant['name']}）的資料；其他公司的資料不會匯入。")
+            else:
+                res = import_candidates(conn, CFG, TID, specs, ACTOR)
+                st.dataframe(pd.DataFrame(res).drop(columns=["case_id"]), hide_index=True, use_container_width=True)
+        except (ValueError, KeyError, C.CaseError) as e:
+            st.error(f"匯入失敗：{e}")
 
 # ---------- 歷史匯入 ----------
 elif page == "歷史匯入":
@@ -478,11 +520,26 @@ elif page == "設定管理":
     st.caption("系統直接讀題目格式的「產業設定_<產業>.xlsx」（需求欄位、試算參數、衍生計算、計價項目、範圍項目、提醒設定）。"
                "上傳新的或修改後的設定檔時，會檢查代碼、型別、率值、公式白名單與前後順序，並重跑試算說明的已知算例，"
                "全部通過才生效；舊版自動備份到 config/industries/history/。換產業只換設定檔，不改程式。")
+    with st.expander("系統管理者（千早數位）：備份與上傳設定檔", expanded=bool(st.session_state.get("admin"))):
+        if not ADMIN_HASH:
+            st.info("尚未設定管理者 PIN（CASEMGR_ADMIN_PIN_HASH），備份與上傳設定檔只能在主機上用指令操作。")
+        elif not st.session_state.get("admin"):
+            apin = st.text_input("管理者 PIN", type="password", key="admin_pin")
+            if st.button("驗證管理者"):
+                if is_locked(conn, TID, "系統管理者"):
+                    st.error("連續輸錯次數過多，請 15 分鐘後再試。")
+                elif verify_admin(apin, ADMIN_HASH):
+                    st.session_state["admin"] = True
+                    C.log_event(conn, TID, None, "登入成功", "系統管理者", by=ACTOR); conn.commit(); st.rerun()
+                else:
+                    C.log_event(conn, TID, None, "登入失敗", "系統管理者", by=ACTOR); conn.commit()
+                    st.error("管理者 PIN 不正確")
+    ADMIN = bool(st.session_state.get("admin"))
     db_path = os.environ.get("CASEMGR_DB", "data/casemgr.db")
-    if os.path.exists(db_path):
-        st.download_button("下載完整備份（資料庫＋設定）", make_backup(db_path),
+    if ADMIN and os.path.exists(db_path):
+        st.download_button("下載完整備份（三家資料庫＋設定檔）", make_backup(db_path),
                            f"backup-{date.today():%Y%m%d}.zip", "application/zip")
-        st.caption("還原請關閉系統後執行：python scripts/backup.py restore <備份檔.zip>")
+        st.caption("備份含三家所有資料，只限管理者下載。還原請關閉系統後執行：python scripts/backup.py restore <備份檔.zip>")
     st.subheader("待提供事項")
     st.caption("以下是題目素材裡查不到的資料。系統不會自行填值。")
     st.dataframe(pd.DataFrame(PENDING), hide_index=True, use_container_width=True)
@@ -507,8 +564,8 @@ elif page == "設定管理":
         st.write("參數：" + "、".join(f"{k}={v}" for k, v in ind.params.items()))
     else:
         st.info("尚未設定計價公式（待企業提供）。報價試算需手動輸入計價項目金額。")
-    up = st.file_uploader("上傳產業設定檔（產業設定_<產業>.xlsx）", type=["xlsx"])
-    if up is not None:
+    up = st.file_uploader("上傳產業設定檔（產業設定_<產業>.xlsx，限管理者）", type=["xlsx"], disabled=not ADMIN)
+    if up is not None and ADMIN:
         try:
             if st.button(f"檢查並套用「{up.name}」"):
                 cfg_dir = Path(os.environ["CASEMGR_CONFIG"]) if os.environ.get("CASEMGR_CONFIG") else CONFIG_DIR
@@ -516,6 +573,22 @@ elif page == "設定管理":
                 C.log_event(conn, TID, None, "更新產業設定", ACTOR, industry=new.code, file=up.name)
                 conn.commit()
                 st.success(f"設定檢查與算例回歸通過，已儲存到 {path}。重新整理頁面後生效。")
+        except ValueError as e:
+            st.error(f"設定未通過，沒有套用：{e}")
+
+    st.subheader("試用客戶設定（客戶、產業設定檔、人員名單）")
+    tpath = (Path(os.environ["CASEMGR_CONFIG"]) if os.environ.get("CASEMGR_CONFIG") else CONFIG_DIR) / "試用客戶設定.xlsx"
+    if ADMIN and tpath.exists():  # 含三家人員名單，只限管理者
+        st.download_button("下載目前的「試用客戶設定.xlsx」", tpath.read_bytes(), "試用客戶設定.xlsx")
+    st.caption("換第四產業：先上傳新的產業設定檔，再上傳在「客戶」分頁指定該產業的試用客戶設定。人員名單上移除的人會改為離職，不能再登入或核准。")
+    tup = st.file_uploader("上傳試用客戶設定.xlsx（限管理者）", type=["xlsx"], disabled=not ADMIN, key="tenants_up")
+    if tup is not None and ADMIN and st.button("檢查並套用試用客戶設定"):
+        try:
+            cfg_dir = Path(os.environ["CASEMGR_CONFIG"]) if os.environ.get("CASEMGR_CONFIG") else CONFIG_DIR
+            new_t, path = validate_and_save_tenants(tup.getvalue(), set(CFG.industries), cfg_dir)
+            C.seed_tenants(conn, load_config(cfg_dir))
+            C.log_event(conn, TID, None, "更新試用客戶設定", ACTOR, tenants=[t["code"] for t in new_t]); conn.commit()
+            st.success(f"已套用 {len(new_t)} 家試用客戶，人員名單已同步。")
         except ValueError as e:
             st.error(f"設定未通過，沒有套用：{e}")
 

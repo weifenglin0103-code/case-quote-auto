@@ -28,8 +28,22 @@ def conn():
 
 
 @pytest.fixture
-def mail(tmp_path):
-    return MailSettings(mode="dryrun", outbox_dir=str(tmp_path / "outbox"))
+def mail(tmp_path, monkeypatch):
+    """正式投遞路徑（live）＋假 SMTP：寄出的信存成 .eml 供檢查。dryrun 只是預覽，另有測試。"""
+    out = tmp_path / "outbox"
+    out.mkdir()
+
+    class FakeSMTP:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def starttls(self, **k): pass
+        def login(self, *a): pass
+        def send_message(self, msg, to_addrs):
+            (out / f"{len(list(out.iterdir())):03d}.eml").write_bytes(bytes(msg))
+
+    monkeypatch.setattr("smtplib.SMTP", FakeSMTP)
+    return MailSettings(mode="live", host="smtp.test", sender="noreply@test.example", outbox_dir=str(out))
 
 
 def T(conn, code):
@@ -192,9 +206,11 @@ def test_failed_send_can_retry(conn, mail, monkeypatch):
     tid, cid = proposal_case(conn)
     qid = make_quote(conn, tid, cid)
     approve_quote(conn, tid, qid, "主管B")
-    monkeypatch.setattr("casemgr.mailer._deliver", lambda *a: (_ for _ in ()).throw(ConnectionRefusedError()))
+    import casemgr.mailer as M
+    real = M._deliver
+    monkeypatch.setattr(M, "_deliver", lambda *a: (_ for _ in ()).throw(ConnectionRefusedError()))
     assert send_quote(conn, CFG, mail, tid, qid, date(2026, 10, 10), "業務B")["status"] == "失敗"
-    monkeypatch.undo()
+    monkeypatch.setattr(M, "_deliver", real)
     assert send_quote(conn, CFG, mail, tid, qid, date(2026, 10, 10), "業務B")["status"] == "已寄出"
 
 
@@ -206,6 +222,26 @@ def test_followup_mail_and_no_email_blocked(conn, mail):
     n = C.find_or_create_case(conn, tid, "北岸大學校友總會", None, date(2026, 10, 10), "x")
     with pytest.raises(C.CaseError):
         send_followup(conn, CFG, mail, tid, n.case_id, date(2026, 10, 10), "業務B")
+
+
+def test_dryrun_is_preview_only(conn, tmp_path, mail):
+    """dryrun 只存 .eml 預覽，不算寄出：報價不變已寄出、不開始算追問；之後可正式寄出。"""
+    preview = MailSettings(mode="dryrun", outbox_dir=str(tmp_path / "preview"))
+    tid, cid = proposal_case(conn)
+    qid = make_quote(conn, tid, cid)
+    approve_quote(conn, tid, qid, "主管B")
+    r = send_quote(conn, CFG, preview, tid, qid, date(2026, 10, 10), "業務B")
+    assert r["status"] == "未寄出（預覽）"
+    assert len(list((tmp_path / "preview").glob("*.eml"))) == 1
+    assert conn.execute("SELECT status FROM quotes WHERE id=?", (qid,)).fetchone()["status"] == "已核准"
+    with pytest.raises(C.CaseError):
+        C.advance_stage(conn, CFG, tid, cid, "範圍確認", "業務B")
+    assert any(t["事件"] == "寄送報價" and t["狀態"] == "未寄出（預覽）" for t in todo_items(conn, CFG, tid, date(2026, 10, 10)))
+    assert send_quote(conn, CFG, mail, tid, qid, date(2026, 10, 10), "業務B")["status"] == "已寄出"
+    n = C.find_or_create_case(conn, tid, "沐光科技", "pm@muguang.example", date(2026, 10, 2), "x")
+    f = send_followup(conn, CFG, preview, tid, n.case_id, date(2026, 10, 9), "業務B")
+    assert f["status"] == "未寄出（預覽）" and "due_on" not in f
+    assert conn.execute("SELECT COUNT(*) FROM followups WHERE case_id=?", (n.case_id,)).fetchone()[0] == 0
 
 
 def test_send_requires_address(conn, mail):

@@ -186,7 +186,7 @@ def import_history(conn, tenant_id: int, content: bytes, mapping: dict, filename
                 if not exists:
                     conn.execute("INSERT INTO followups (case_id, sent_on, due_on, missing_fields, resolved_on)"
                                  " VALUES (?,?,?,?,?)", (m.case_id, fsent.isoformat(), fsent.isoformat(),
-                                                         json.dumps([{"label": "（歷史紀錄）"}], ensure_ascii=False),
+                                                         json.dumps([{"label": "追蹤表未列缺漏明細"}], ensure_ascii=False),
                                                          replied.isoformat() if replied else None))
                     stats["followups"] += 1
         except CaseError as exc:
