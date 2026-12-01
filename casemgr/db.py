@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS staff (
     name TEXT NOT NULL,
     role TEXT NOT NULL,
     active INTEGER NOT NULL DEFAULT 1,
+    pin_hash TEXT,                 -- pbkdf2_sha256$迭代$salt$hash；未設定者無法登入
     UNIQUE (tenant_id, name)
 );
 CREATE TABLE IF NOT EXISTS company_aliases (
@@ -88,11 +89,21 @@ CREATE TABLE IF NOT EXISTS quotes (
     margin TEXT NOT NULL,
     items TEXT NOT NULL,           -- JSON
     required_roles TEXT NOT NULL,  -- JSON
-    status TEXT NOT NULL DEFAULT '待送核',  -- 待送核 / 待加簽 / 已核准 / 已寄出 / 作廢
+    status TEXT NOT NULL DEFAULT '待送核',  -- 待送核 / 待加簽 / 已核准 / 退回 / 已寄出 / 作廢
     created_by TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE (case_id, version)
 );
+CREATE TABLE IF NOT EXISTS quote_approvals (
+    id INTEGER PRIMARY KEY,
+    quote_id INTEGER NOT NULL REFERENCES quotes(id),
+    role TEXT NOT NULL,            -- 以哪個角色簽核：業務主管 / 總經理
+    staff_id INTEGER NOT NULL REFERENCES staff(id),
+    decision TEXT NOT NULL,        -- 核准 / 退回
+    note TEXT,
+    at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS ix_quote_approvals_q ON quote_approvals(quote_id);
 CREATE TABLE IF NOT EXISTS followups (
     id INTEGER PRIMARY KEY,
     case_id INTEGER NOT NULL REFERENCES cases(id),
@@ -120,4 +131,13 @@ def connect(path: str | Path = "data/casemgr.db") -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    _migrate(conn)
     return conn
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """替第一步驟建立的舊資料庫補上新欄位。"""
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(staff)")}
+    if "pin_hash" not in cols:
+        conn.execute("ALTER TABLE staff ADD COLUMN pin_hash TEXT")
+        conn.commit()

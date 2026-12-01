@@ -6,10 +6,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from casemgr import cases as C  # noqa: E402
+from casemgr.auth import set_pin  # noqa: E402
 from casemgr.config import load_config  # noqa: E402
 from casemgr.db import connect  # noqa: E402
 
 D = date.fromisoformat
+DEMO_PIN = "1234"
 
 
 def main(db_path: str = "data/casemgr.db") -> None:
@@ -67,8 +69,11 @@ def main(db_path: str = "data/casemgr.db") -> None:
             ("completion_date", "2026-12-20", "12/20 前完工", False)]),
         ("業務筆記", "2026-10-07", "M06", "完工 12/10", [("completion_date", "2026-12-10", "12/10 完工", False)]),
     ])
+    # 示範用 PIN：所有人員皆為 1234（僅限本機示範，正式使用請以 scripts/set_pin.py 個別設定）
+    for tenant_id, name in conn.execute("SELECT tenant_id, name FROM staff").fetchall():
+        set_pin(conn, tenant_id, name, DEMO_PIN, "示範匯入")
     conn.close()
-    print(f"已建立示範資料：{p}")
+    print(f"已建立示範資料：{p}（示範人員 PIN 皆為 {DEMO_PIN}）")
 
 
 if __name__ == "__main__":

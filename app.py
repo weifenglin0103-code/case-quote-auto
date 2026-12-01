@@ -6,7 +6,9 @@ from datetime import date
 import pandas as pd
 import streamlit as st
 
+from casemgr import auth as A
 from casemgr import cases as C
+from casemgr import quotes as Q
 from casemgr.config import load_config
 from casemgr.db import connect
 from casemgr.pricing import PricingError, budget_position, calculate_quote, required_approvals
@@ -30,12 +32,33 @@ conn = get_conn()
 tenants = [dict(r) for r in conn.execute("SELECT * FROM tenants ORDER BY id")]
 tenant = st.sidebar.selectbox("試用公司", tenants, format_func=lambda r: f"{r['name']}（{CFG.industries[r['industry']].name}）")
 TID = tenant["id"]
-staff = [dict(r) for r in conn.execute("SELECT name, role FROM staff WHERE tenant_id=? AND active=1", (TID,))]
-me = st.sidebar.selectbox("操作人員（試辦：由人員名單選擇）", staff, format_func=lambda r: f"{r['name']}／{r['role']}")
-ACTOR = me["name"] if me else "未指定"
+
+# 登入身分綁定試用公司；切換公司即登出
+user = st.session_state.get("user")
+if user and user["tenant_id"] != TID:
+    st.session_state.pop("user"); user = None
+if not user:
+    staff = [r["name"] for r in conn.execute("SELECT name FROM staff WHERE tenant_id=? AND active=1 ORDER BY id", (TID,))]
+    with st.sidebar.form("login"):
+        name = st.selectbox("人員", staff)
+        pin = st.text_input("PIN", type="password")
+        if st.form_submit_button("登入"):
+            u = A.authenticate(conn, TID, name, pin)
+            if u:
+                st.session_state["user"] = u; st.rerun()
+            st.error("人員或 PIN 錯誤（尚未設定 PIN 請洽管理者執行 scripts/set_pin.py）")
+    st.info("請先在左側登入。")
+    st.stop()
+
+ACTOR = user["name"]
+st.sidebar.success(f"已登入：{user['name']}／{user['role']}")
+if st.sidebar.button("登出"):
+    st.session_state.pop("user"); st.rerun()
 today = st.sidebar.date_input("基準日（可回放歷史日期）", value=date.today())
-page = st.sidebar.radio("功能", ["案件總覽", "新增來源", "需求確認與補件", "報價試算", "待辦與期限", "異動紀錄"])
-st.sidebar.caption("第一步驟 MVP。核准、寄信與週報於下一步驟實作。")
+n_pending = len(Q.pending_for(conn, TID, user["id"]))
+page = st.sidebar.radio("功能", ["案件總覽", "新增來源", "需求確認與補件", "報價試算",
+                                 f"報價簽核（{n_pending}）", "待辦與期限", "異動紀錄"])
+st.sidebar.caption("第二步驟：已含 PIN 登入與報價核准／加簽。寄信與週報於後續步驟實作。")
 
 
 def case_picker(key):
@@ -219,11 +242,49 @@ elif page == "報價試算":
                 st.error(str(e))
     except PricingError as e:
         st.warning(f"試算被阻擋：{e}")
-    qs = conn.execute("SELECT version, quote_date, price_ex_tax, total_incl_tax, margin, required_roles, status"
-                      " FROM quotes WHERE case_id=? ORDER BY version DESC", (case["id"],)).fetchall()
+    qs = conn.execute("SELECT * FROM quotes WHERE case_id=? ORDER BY version DESC", (case["id"],)).fetchall()
     if qs:
         st.subheader("報價版本")
-        st.dataframe(pd.DataFrame([dict(r) for r in qs]), hide_index=True, use_container_width=True)
+        data = []
+        for r in qs:
+            signs = "、".join(f"{a['role']} {a['staff']} {a['decision']}" for a in Q.approvals_of(conn, TID, r["id"]))
+            data.append({"版本": r["version"], "報價日": r["quote_date"], "採用未稅": r["price_ex_tax"],
+                         "含稅總價": r["total_incl_tax"], "毛利率": f"{float(r['margin']):.2%}",
+                         "所需核准": "、".join(json.loads(r["required_roles"])), "狀態": r["status"],
+                         "待簽關卡": Q.next_role(conn, r) or "", "簽核紀錄": signs})
+        st.dataframe(pd.DataFrame(data), hide_index=True, use_container_width=True)
+
+# ---------- 報價簽核 ----------
+elif page.startswith("報價簽核"):
+    st.header("報價簽核")
+    st.caption(f"以 {user['name']}／{user['role']} 身分簽核。只列出輪到你的角色、且非你建立的報價。")
+    pending = Q.pending_for(conn, TID, user["id"])
+    if not pending:
+        st.success("目前沒有待你簽核的報價。")
+    for p in pending:
+        roles = json.loads(p["required_roles"])
+        with st.expander(f"{p['case_no']}　{p['company_name']}　v{p['version']}　[{p['status']}]", expanded=True):
+            m = st.columns(5)
+            for col, (k, v) in zip(m, [("成本", p["cost"]), ("未稅底價", p["floor_ex_tax"]),
+                                       ("採用未稅", p["price_ex_tax"]), ("含稅總價", p["total_incl_tax"])]):
+                col.metric(k, f"{v:,}")
+            m[4].metric("毛利率", f"{float(p['margin']):.2%}")
+            st.write(f"建立人：{p['created_by']}　所需核准：{' → '.join(roles)}")
+            if p["price_ex_tax"] < p["floor_ex_tax"]:
+                st.warning("採用價低於底價。")
+            st.table(pd.DataFrame(json.loads(p["items"])))
+            prev = Q.approvals_of(conn, TID, p["id"])
+            if prev:
+                st.caption("已簽：" + "、".join(f"{a['role']} {a['staff']}（{a['at']}）" for a in prev))
+            note = st.text_input("意見（退回必填）", key=f"an_{p['id']}")
+            c1, c2 = st.columns(2)
+            for col, decision in ((c1, "核准"), (c2, "退回")):
+                if col.button(decision, key=f"ad_{decision}_{p['id']}"):
+                    try:
+                        s = Q.decide_quote(conn, TID, p["id"], user["id"], decision, note)
+                        st.success(f"已{decision}，狀態：{s}"); st.rerun()
+                    except C.CaseError as e:
+                        st.error(str(e))
 
 # ---------- 待辦與期限 ----------
 elif page == "待辦與期限":
