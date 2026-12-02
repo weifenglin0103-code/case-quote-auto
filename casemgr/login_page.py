@@ -208,7 +208,7 @@ def render_admin(conn, admin_hash: Optional[str]) -> None:
 def _account_list(conn) -> None:
     pending = A.list_accounts(conn, A.PENDING)
     active = A.list_accounts(conn, A.ACTIVE)
-    requests, accounts = st.tabs([f"待開通（{len(pending)}）", f"已開通（{len(active)}）"])
+    requests, accounts, companies = st.tabs([f"待開通（{len(pending)}）", f"已開通（{len(active)}）", "公司管理"])
     with requests:
         if pending:
             st.info("開通前請向員工本人確認申請。開通後即取得名單上的職務權限。")
@@ -235,6 +235,114 @@ def _account_list(conn) -> None:
                 details.caption(f"帳號：{a['username']}{note}")
                 if action.button("停用", key=f"rm_{a['staff_id']}_{a['username']}"):
                     _act(lambda: A.remove_account(conn, a["staff_id"]))
+    with companies:
+        _company_admin(conn)
+
+
+def _config_dir():
+    import os
+    from pathlib import Path
+
+    from .config import CONFIG_DIR
+    return Path(os.environ["CASEMGR_CONFIG"]) if os.environ.get("CASEMGR_CONFIG") else CONFIG_DIR
+
+
+def _apply_new_tenants(conn, entries, industries) -> None:
+    """寫入試用客戶設定、同步資料庫並記錄。"""
+    from . import cases as C
+    from . import tenant_admin as T
+    from .config import load_config
+    cfg_dir = _config_dir()
+    added, path = T.add_tenants(entries, industries, cfg_dir)
+    C.seed_tenants(conn, load_config(cfg_dir))
+    for t in added:
+        tid = conn.execute("SELECT id FROM tenants WHERE code=?", (t["code"],)).fetchone()["id"]
+        C.log_event(conn, tid, None, "新增試用公司", "系統管理者", code=t["code"], name=t["name"],
+                    industry=t["industry"], file=str(path))
+    conn.commit()
+    st.session_state[_FLASH] = ("已新增：" + "、".join(f"{t['name']}（{t['code']}）" for t in added) +
+                                "。已寫入「試用客戶設定.xlsx」（舊版備份在 config/history/），員工現在可以申請帳號。")
+    st.rerun()
+
+
+def _company_admin(conn) -> None:
+    """新增試用公司：畫面輸入一家，或上傳 Excel 一次匯入多家。"""
+    import pandas as pd
+
+    from . import tenant_admin as T
+    from .config import load_config
+
+    flash = st.session_state.pop(_FLASH, None)
+    if flash:
+        st.success(flash)
+    cfg_dir = _config_dir()
+    try:
+        cfg = load_config(cfg_dir)
+    except Exception as e:  # noqa: BLE001 - 設定檔壞掉時仍顯示管理畫面
+        st.error(f"讀不到設定檔：{e}")
+        return
+    industries = {name: ind.source_file for name, ind in cfg.industries.items()}
+
+    st.subheader("目前的試用公司")
+    counts = {r["code"]: r["n"] for r in conn.execute(
+        "SELECT t.code, COUNT(c.id) AS n FROM tenants t LEFT JOIN cases c ON c.tenant_id=t.id GROUP BY t.code")}
+    st.dataframe(pd.DataFrame([{"客戶代碼": t["code"], "公司名稱": t["name"], "產業": t["industry"],
+                                "信箱網域": t["email_domain"], "人員數": len(t["staff"]),
+                                "案件數": counts.get(t["code"], 0)} for t in cfg.tenants]),
+                 hide_index=True, width="stretch")
+    if not industries:
+        st.warning("還沒有任何產業設定檔，請先到員工工作區「設定管理」上傳產業設定檔。")
+        return
+    st.caption("新增的公司會寫進「試用客戶設定.xlsx」，舊版自動備份。新產業請先上傳該產業的設定檔。"
+               "要讓主管週報同步到 Google 試算表，還要把客戶代碼加進 GitHub 變數 SHEETS_TENANT_CODE"
+               "（公司有案件後再加，否則同步驗證會失敗）。")
+
+    manual, upload = st.tabs(["逐筆輸入", "上傳 Excel 匯入"])
+    with manual:
+        with st.form("add_tenant", border=False):
+            c1, c2 = st.columns(2)
+            code = c1.text_input("客戶代碼", max_chars=8, help="英文大寫開頭，2 到 8 個英文大寫或數字，例如 XY")
+            name = c2.text_input("公司名稱")
+            c3, c4 = st.columns(2)
+            industry = c3.selectbox("產業", list(industries))
+            domain = c4.text_input("信箱網域（選填）", placeholder="example.com.tw",
+                                   help="用來辨認客戶來信屬於哪家公司")
+            st.markdown("**人員名單**（至少一位業務主管）")
+            staff = st.data_editor(
+                pd.DataFrame([{"姓名": "", "職務": "業務主管", "信箱": ""},
+                              {"姓名": "", "職務": "業務", "信箱": ""}]),
+                num_rows="dynamic", hide_index=True, width="stretch", key="new_staff",
+                column_config={"職務": st.column_config.SelectboxColumn("職務", options=list(T.ROLES), required=True)})
+            submitted = st.form_submit_button("新增公司", type="primary")
+        if submitted:
+            people = [{"name": r.get("姓名"), "role": r.get("職務"), "email": r.get("信箱")}
+                      for r in staff.fillna("").to_dict("records")]
+            try:
+                _apply_new_tenants(conn, [({"code": code, "name": name, "industry": industry,
+                                            "email_domain": domain}, people)], industries)
+            except ValueError as e:
+                st.error(f"沒有新增：{e}")
+
+    with upload:
+        st.write("用範本填好公司與人員後上傳，可一次新增多家。任何一家有錯就全部不寫入。")
+        st.download_button("下載匯入範本", T.import_template(), "新增公司匯入範本.xlsx",
+                           "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        up = st.file_uploader("上傳匯入檔（.xlsx）", type=["xlsx"], key="tenant_import")
+        if up is not None:
+            try:
+                entries = T.read_import(up.getvalue())
+            except ValueError as e:
+                st.error(str(e))
+            else:
+                st.dataframe(pd.DataFrame([{"客戶代碼": t["code"], "公司名稱": t["name"], "產業": t["industry"],
+                                            "信箱網域": t["email_domain"],
+                                            "人員": "、".join(f"{p['name']}（{p['role']}）" for p in s)}
+                                           for t, s in entries]), hide_index=True, width="stretch")
+                if st.button(f"確認匯入 {len(entries)} 家公司", type="primary"):
+                    try:
+                        _apply_new_tenants(conn, entries, industries)
+                    except ValueError as e:
+                        st.error(f"沒有匯入：{e}")
 
 
 def _act(action) -> None:
