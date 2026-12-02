@@ -44,6 +44,7 @@ def report_rows(db_path, config_path, tenant_code, start, end):
         ["公司", report["tenant"]],
         ["統計起日", report["start"]],
         ["統計迄日", report["end"]],
+        ["資料來源", os.environ.get("REPORT_SOURCE") or "正式資料庫"],
         ["新案件數", len(report["new_cases"])],
         ["系統已寄報價數", report["sent_count"]],
         ["歷史已寄報價數", report["hist_count"]],

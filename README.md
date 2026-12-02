@@ -108,6 +108,8 @@ GitHub Actions 可手動把單一公司的週報統計寫入指定試算表的�
 
 同步 workflow 合併至預設分支後，在 GitHub Actions 選 **Sync weekly report to Google Sheets**，輸入含首尾的起訖日，先勾選 `dry_run` 驗證來源。成功後取消勾選再執行，並用 Streamlit 的同公司、同區間對帳。重跑會覆寫同一份週報摘要。同步只讀取既有資料庫，若目標公司沒有案件，會中止以便確認資料來源。
 
+**展示模式**：Run workflow 時勾選 `demo`，會改在 GitHub 雲端電腦用 repo 內的題目素材產生 10/14 展示資料庫再同步，不需 Windows runner，也不需 `CASEMGR_DB`、`CASEMGR_CONFIG`。試算表會標示「資料來源：10/14 展示資料」。
+
 本機也可先設定 `CASEMGR_DB`、`CASEMGR_CONFIG`、`SHEETS_TENANT_CODE` 三個環境變數，再執行：
 
 ```bash

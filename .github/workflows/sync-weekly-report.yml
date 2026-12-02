@@ -15,6 +15,10 @@ on:
         description: Validate the source without writing to Google Sheets
         default: true
         type: boolean
+      demo:
+        description: Use the 10/14 demo data built on a GitHub-hosted runner instead of the Windows database
+        default: false
+        type: boolean
 
 concurrency:
   group: sheets-weekly-report
@@ -22,7 +26,7 @@ concurrency:
 
 jobs:
   sync:
-    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && !inputs.demo
     runs-on: [self-hosted, Windows, casemgr-sheets]
     environment: google-sheets
     permissions:
@@ -61,3 +65,49 @@ jobs:
         env:
           SHEETS_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
         run: python scripts/sync_weekly_report.py --start "$env:REPORT_START" --end "$env:REPORT_END"
+
+  # 展示模式：在 GitHub 雲端電腦用 repo 內的題目素材產生 10/14 展示資料庫，再寫入試算表（不需 Windows runner）
+  sync-demo:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && inputs.demo
+    runs-on: ubuntu-latest
+    environment: google-sheets
+    permissions:
+      contents: read
+      id-token: write
+    timeout-minutes: 10
+    env:
+      SHEETS_TENANT_CODE: ${{ vars.SHEETS_TENANT_CODE }}
+      SHEETS_SPREADSHEET_ID: ${{ vars.SHEETS_SPREADSHEET_ID }}
+      REPORT_START: ${{ inputs.start }}
+      REPORT_END: ${{ inputs.end }}
+      REPORT_SOURCE: 10/14 展示資料（題目素材回放）
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install -r requirements.txt
+      - name: Build demo database
+        run: |
+          python scripts/replay_1014.py --out "$RUNNER_TEMP/replay"
+          echo "CASEMGR_DB=$RUNNER_TEMP/replay/replay.db" >> "$GITHUB_ENV"
+          echo "CASEMGR_CONFIG=$GITHUB_WORKSPACE/config" >> "$GITHUB_ENV"
+      - name: Validate report source
+        run: python scripts/sync_weekly_report.py --start "$REPORT_START" --end "$REPORT_END" --dry-run
+      - name: Authenticate to Google
+        if: ${{ !inputs.dry_run }}
+        id: google
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          access_token_scopes: https://www.googleapis.com/auth/spreadsheets
+          create_credentials_file: false
+      - name: Publish weekly report
+        if: ${{ !inputs.dry_run }}
+        env:
+          SHEETS_ACCESS_TOKEN: ${{ steps.google.outputs.access_token }}
+        run: python scripts/sync_weekly_report.py --start "$REPORT_START" --end "$REPORT_END"
