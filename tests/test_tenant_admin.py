@@ -79,3 +79,63 @@ def test_import_is_all_or_nothing(cfg_dir):
 def test_read_import_rejects_wrong_format():
     with pytest.raises(ValueError):
         T.read_import(b"not an xlsx")
+
+
+def test_update_tenant_changes_name_domain_and_staff(cfg_dir):
+    conn = connect(":memory:")
+    C.seed_tenants(conn, CFG)
+    ly = CFG.tenants[0]
+    staff = [{"name": s["name"], "role": s["role"], "email": s["email"]} for s in ly["staff"][:-1]]
+    staff.append({"name": "新同事", "role": "業務", "email": "new@lingyue.example.com"})
+    T.update_tenant("LY", {"name": "聆悅客服（改名）", "industry": ly["industry"], "email_domain": "ly.example.com"},
+                    staff, INDUSTRIES, cfg_dir, case_count=3)
+    cfg = load_config(cfg_dir)
+    assert [t["code"] for t in cfg.tenants] == ["LY", "NX", "MQ"]          # 順序與其他公司不變
+    assert cfg.tenants[0]["name"] == "聆悅客服（改名）"
+    assert cfg.tenants[0]["email_domain"] == "ly.example.com"
+    assert [len(t["staff"]) for t in cfg.tenants[1:]] == [len(t["staff"]) for t in CFG.tenants[1:]]
+    C.seed_tenants(conn, cfg)
+    assert conn.execute("SELECT name FROM tenants WHERE code='LY'").fetchone()[0] == "聆悅客服（改名）"
+    removed = ly["staff"][-1]["name"]
+    assert conn.execute("SELECT active FROM staff WHERE name=?", (removed,)).fetchone()[0] == 0
+    assert conn.execute("SELECT active FROM staff WHERE name='新同事'").fetchone()[0] == 1
+
+
+def test_update_tenant_guards(cfg_dir):
+    ly = CFG.tenants[0]
+    other = next(i for i in INDUSTRIES if i != ly["industry"])
+    staff = ly["staff"]
+    with pytest.raises(ValueError, match="不能更換產業"):
+        T.update_tenant("LY", {"name": ly["name"], "industry": other, "email_domain": ""}, staff, INDUSTRIES,
+                        cfg_dir, case_count=1)
+    with pytest.raises(ValueError, match="已經存在"):
+        T.update_tenant("LY", {"name": CFG.tenants[1]["name"], "industry": ly["industry"], "email_domain": ""},
+                        staff, INDUSTRIES, cfg_dir)
+    # 沒有案件時可以換產業；名稱維持自己原本的名字不算重複
+    T.update_tenant("LY", {"name": ly["name"], "industry": other, "email_domain": ""}, staff, INDUSTRIES, cfg_dir)
+    assert load_config(cfg_dir).tenants[0]["industry"] == other
+
+
+def test_remove_and_restore_tenant(cfg_dir):
+    conn = connect(":memory:")
+    C.seed_tenants(conn, CFG)
+    tid = conn.execute("SELECT id FROM tenants WHERE code='MQ'").fetchone()[0]
+    T.remove_tenant("MQ", INDUSTRIES, cfg_dir)
+    cfg = load_config(cfg_dir)
+    assert [t["code"] for t in cfg.tenants] == ["LY", "NX"]
+    assert all(t["code"] != "MQ" for t in cfg.tenants)
+    C.seed_tenants(conn, cfg)
+    assert conn.execute("SELECT id FROM tenants WHERE code='MQ'").fetchone()[0] == tid   # 資料保留
+    # 用相同代碼重新新增即恢復同一家（同一個 tenant id）
+    T.add_tenants([_new(code="MQ", name="木七空間設計", industry="裝潢", domain="muqi.example.com")], INDUSTRIES, cfg_dir)
+    C.seed_tenants(conn, load_config(cfg_dir))
+    assert conn.execute("SELECT id FROM tenants WHERE code='MQ'").fetchone()[0] == tid
+
+
+def test_cannot_remove_last_tenant(cfg_dir):
+    T.remove_tenant("MQ", INDUSTRIES, cfg_dir)
+    T.remove_tenant("NX", INDUSTRIES, cfg_dir)
+    with pytest.raises(ValueError, match="至少要保留"):
+        T.remove_tenant("LY", INDUSTRIES, cfg_dir)
+    with pytest.raises(ValueError, match="找不到"):
+        T.remove_tenant("ZZ", INDUSTRIES, cfg_dir)

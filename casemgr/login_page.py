@@ -297,7 +297,7 @@ def _company_admin(conn) -> None:
                "要讓主管週報同步到 Google 試算表，還要把客戶代碼加進 GitHub 變數 SHEETS_TENANT_CODE"
                "（公司有案件後再加，否則同步驗證會失敗）。")
 
-    manual, upload = st.tabs(["逐筆輸入", "上傳 Excel 匯入"])
+    manual, upload, edit = st.tabs(["逐筆輸入", "上傳 Excel 匯入", "修改／停用"])
     with manual:
         with st.form("add_tenant", border=False):
             c1, c2 = st.columns(2)
@@ -343,6 +343,70 @@ def _company_admin(conn) -> None:
                         _apply_new_tenants(conn, entries, industries)
                     except ValueError as e:
                         st.error(f"沒有匯入：{e}")
+
+    with edit:
+        _edit_tenant(conn, cfg, industries, counts)
+
+
+def _edit_tenant(conn, cfg, industries, counts) -> None:
+    """修改公司資料與人員名單，或停用（從試用名單移除，資料保留）。"""
+    import pandas as pd
+
+    from . import cases as C
+    from . import tenant_admin as T
+    from .config import load_config
+
+    names = {t["code"]: f"{t['name']}（{t['code']}）" for t in cfg.tenants}
+    code = st.selectbox("選擇公司", list(names), format_func=names.__getitem__, key="edit_tenant_code")
+    t = next(x for x in cfg.tenants if x["code"] == code)
+    n_cases = counts.get(code, 0)
+    cfg_dir = _config_dir()
+
+    def done(message, **detail):
+        C.seed_tenants(conn, load_config(cfg_dir))
+        tid = conn.execute("SELECT id FROM tenants WHERE code=?", (code,)).fetchone()["id"]
+        C.log_event(conn, tid, None, message, "系統管理者", code=code, **detail)
+        conn.commit()
+        st.session_state[_FLASH] = f"{t['name']}（{code}）已{message[:2]}。設定檔舊版備份在 config/history/。"
+        st.rerun()
+
+    with st.form(f"edit_tenant_{code}", border=False):
+        c1, c2 = st.columns(2)
+        name = c1.text_input("公司名稱", value=t["name"])
+        options = list(industries)
+        industry = c2.selectbox("產業", options, index=options.index(t["industry"]) if t["industry"] in options else 0,
+                                disabled=bool(n_cases),
+                                help=f"已有 {n_cases} 件案件，不能更換產業" if n_cases else None)
+        domain = st.text_input("信箱網域（選填）", value=t["email_domain"])
+        st.markdown("**人員名單**")
+        st.caption("刪掉的人會改為離職，不能再登入或核准；改名等於刪掉舊名、新增新名（舊帳號會失效）。")
+        staff = st.data_editor(
+            pd.DataFrame([{"姓名": p["name"], "職務": p["role"], "信箱": p["email"] or ""} for p in t["staff"]]
+                         or [{"姓名": "", "職務": "業務主管", "信箱": ""}]),
+            num_rows="dynamic", hide_index=True, width="stretch", key=f"edit_staff_{code}",
+            column_config={"職務": st.column_config.SelectboxColumn("職務", options=list(T.ROLES), required=True)})
+        saved = st.form_submit_button("儲存修改", type="primary")
+    if saved:
+        people = [{"name": r.get("姓名"), "role": r.get("職務"), "email": r.get("信箱")}
+                  for r in staff.fillna("").to_dict("records")]
+        try:
+            T.update_tenant(code, {"name": name, "industry": t["industry"] if n_cases else industry,
+                                   "email_domain": domain}, people, industries, cfg_dir, n_cases)
+            done("修改試用公司", name=name)
+        except ValueError as e:
+            st.error(f"沒有儲存：{e}")
+
+    with st.expander("停用這家公司"):
+        st.warning(f"停用後 {t['name']} 會從試用名單移除，員工無法登入。資料庫裡的 {n_cases} 件案件與紀錄都會保留；"
+                   "之後用相同客戶代碼重新新增即可恢復。若代碼在 GitHub 變數 SHEETS_TENANT_CODE 裡，請一併移除，"
+                   "否則週報同步會失敗。")
+        sure = st.checkbox(f"我確定要停用 {t['name']}（{code}）", key=f"sure_{code}")
+        if st.button("停用", disabled=not sure, key=f"remove_{code}"):
+            try:
+                T.remove_tenant(code, industries, cfg_dir)
+                done("停用試用公司", cases_kept=n_cases)
+            except ValueError as e:
+                st.error(f"沒有停用：{e}")
 
 
 def _act(action) -> None:

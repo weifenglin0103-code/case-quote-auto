@@ -171,3 +171,74 @@ def import_template() -> bytes:
     out = io.BytesIO()
     wb.save(out)
     return out.getvalue()
+
+
+# ---------- 修改與停用 ----------
+
+def _read_existing(config_dir: Path) -> tuple[bytes, list[dict]]:
+    path = tenants_path(config_dir)
+    if not path.exists():
+        raise ValueError(f"找不到 {path}")
+    content = path.read_bytes()
+    with tempfile.TemporaryDirectory() as tmp:
+        p = Path(tmp) / path.name
+        p.write_bytes(content)
+        return content, load_tenants_xlsx(p)
+
+
+def _rows_of(ws, code: str) -> list[int]:
+    header, last = _last_row(ws, "客戶代碼")
+    return [r for r in range(header + 1, last + 1) if _s(ws.cell(row=r, column=1).value) == code]
+
+
+def rewrite_tenant(content: bytes, code: str, tenant: dict | None, staff: list[dict] | None) -> bytes:
+    """改寫某家公司：tenant/staff 為 None 表示從設定檔移除（停用）。其他公司的列不動。"""
+    wb = load_workbook(io.BytesIO(content))
+    ws_t, ws_s = wb["客戶"], wb["人員"]
+    rows = _rows_of(ws_t, code)
+    if not rows:
+        raise ValueError(f"設定檔裡找不到客戶代碼 {code}")
+    for r in reversed(_rows_of(ws_s, code)):
+        ws_s.delete_rows(r)
+    if tenant is None:
+        for r in reversed(rows):
+            ws_t.delete_rows(r)
+    else:
+        for col, v in enumerate((tenant["code"], tenant["name"], tenant["industry"],
+                                 tenant["config_file"], tenant["email_domain"] or None), start=1):
+            ws_t.cell(row=rows[0], column=col, value=v)
+        _, last_s = _last_row(ws_s, "客戶代碼")
+        for p in staff or []:
+            last_s += 1
+            for col, v in enumerate((code, p["name"], p["role"], p["email"]), start=1):
+                ws_s.cell(row=last_s, column=col, value=v)
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def update_tenant(code: str, tenant: dict, staff: list[dict], industries: dict[str, str],
+                  config_dir: Path = CONFIG_DIR, case_count: int = 0) -> tuple[dict, Path]:
+    """修改公司名稱、產業、信箱網域與人員名單。客戶代碼不能改；已有案件時不能換產業（案件欄位依產業而定）。"""
+    content, existing = _read_existing(config_dir)
+    old = next((t for t in existing if t["code"] == code), None)
+    if old is None:
+        raise ValueError(f"設定檔裡找不到客戶代碼 {code}")
+    if case_count and _s(tenant.get("industry")) != old["industry"]:
+        raise ValueError(f"{old['name']} 已有 {case_count} 件案件，不能更換產業（案件的需求欄位與試算依產業而定）")
+    t, s = check_new_tenant({**tenant, "code": code}, staff, industries,
+                            [x for x in existing if x["code"] != code])
+    validate_and_save_tenants(rewrite_tenant(content, code, t, s), set(industries), Path(config_dir))
+    return t, tenants_path(config_dir)
+
+
+def remove_tenant(code: str, industries: dict[str, str], config_dir: Path = CONFIG_DIR) -> Path:
+    """停用：從試用客戶設定移除這家公司與人員。資料庫裡的案件與紀錄保留，員工無法再登入；
+    之後用相同代碼重新新增即恢復。"""
+    content, existing = _read_existing(config_dir)
+    if not any(t["code"] == code for t in existing):
+        raise ValueError(f"設定檔裡找不到客戶代碼 {code}")
+    if len(existing) == 1:
+        raise ValueError("至少要保留一家試用公司")
+    validate_and_save_tenants(rewrite_tenant(content, code, None, None), set(industries), Path(config_dir))
+    return tenants_path(config_dir)

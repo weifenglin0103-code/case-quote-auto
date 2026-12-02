@@ -53,6 +53,8 @@ def seed_tenants(conn: sqlite3.Connection, cfg: Config) -> None:
     for t in cfg.tenants:
         conn.execute("INSERT OR IGNORE INTO tenants (code, name, industry) VALUES (?,?,?)",
                      (t["code"], t["name"], t["industry"]))
+        # 管理後台可修改公司名稱與產業：以試用客戶設定為準
+        conn.execute("UPDATE tenants SET name=?, industry=? WHERE code=?", (t["name"], t["industry"], t["code"]))
         tid = conn.execute("SELECT id FROM tenants WHERE code=?", (t["code"],)).fetchone()["id"]
         names = []
         for s in t.get("staff", []):
