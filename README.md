@@ -102,7 +102,7 @@ GitHub Actions 可手動把單一公司的週報統計寫入指定試算表的�
 | `CASEMGR_DB` | runner 上現有 SQLite 檔案的絕對路徑 |
 | `CASEMGR_CONFIG` | runner 上 Streamlit 使用的設定目錄絕對路徑 |
 | `SHEETS_TENANT_CODE` | 目標公司代碼；多家用逗號分隔，例如 `LY,NX,MQ` |
-| `SHEETS_SPREADSHEET_ID` | 試算表網址中 `/d/` 和下一個斜線之間的 ID；多家用逗號分隔，順序與公司代碼相同 |
+| `SHEETS_SPREADSHEET_ID` | 試算表網址中 `/d/` 和下一個斜線之間的 ID。多家可共用一份（只填一個 ID，每家寫在「主管週報_公司名稱」分頁，沒有就自動新增），或各用一份（逗號分隔，順序與公司代碼相同，寫在「主管週報」分頁） |
 | `GCP_WORKLOAD_IDENTITY_PROVIDER` | Google Cloud 中含專案編號的 provider 完整資源名稱 |
 | `GCP_SERVICE_ACCOUNT` | 已取得試算表編輯權限的服務帳號 email |
 

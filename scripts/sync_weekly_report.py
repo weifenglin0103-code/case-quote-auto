@@ -53,30 +53,42 @@ def report_rows(db_path, config_path, tenant_code, start, end):
     ]
 
 
-def publish(spreadsheet_id, token, rows):
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", spreadsheet_id):
-        raise ValueError("SHEETS_SPREADSHEET_ID must contain the spreadsheet ID.")
-    if not token:
-        raise ValueError("A Google OAuth access token is required for publishing.")
-    payload = {
-        "valueInputOption": "RAW",
-        "data": [{"range": f"'主管週報'!A1:B{len(rows)}", "values": rows}],
-    }
+TAB = "主管週報"
+
+
+def _call(url, token, payload=None):
     request = Request(
-        f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}/values:batchUpdate",
-        data=json.dumps(payload).encode("utf-8"),
+        url,
+        data=None if payload is None else json.dumps(payload).encode("utf-8"),
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        method="POST",
+        method="GET" if payload is None else "POST",
     )
     try:
         with urlopen(request, timeout=30) as response:
-            response.read()
+            return json.loads(response.read() or b"{}")
     except HTTPError as exc:
         raise ValueError(_google_error(exc)) from None
 
 
+def publish(spreadsheet_id, token, rows, tab=TAB):
+    """把摘要寫進指定分頁的 A、B 欄；分頁不存在時先新增。"""
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", spreadsheet_id):
+        raise ValueError("SHEETS_SPREADSHEET_ID must contain the spreadsheet ID.")
+    if not token:
+        raise ValueError("A Google OAuth access token is required for publishing.")
+    base = f"https://sheets.googleapis.com/v4/spreadsheets/{spreadsheet_id}"
+    meta = _call(f"{base}?fields=sheets.properties.title", token)
+    titles = {sheet["properties"]["title"] for sheet in meta.get("sheets", [])}
+    if tab not in titles:
+        _call(f"{base}:batchUpdate", token, {"requests": [{"addSheet": {"properties": {"title": tab}}}]})
+    _call(f"{base}/values:batchUpdate", token, {
+        "valueInputOption": "RAW",
+        "data": [{"range": f"'{tab}'!A1:B{len(rows)}", "values": rows}],
+    })
+
+
 GOOGLE_HINTS = {
-    400: "Check that the spreadsheet has a tab named 主管週報.",
+    400: "Check the tab name and the spreadsheet ID.",
     401: "Check the Workload Identity provider and service account variables.",
     403: "Check that the spreadsheet is shared with the service account as an editor"
          " and that the Google Sheets API is enabled.",
@@ -94,7 +106,8 @@ def _google_error(exc):
 
 
 def targets(tenant_codes, spreadsheet_ids, dry_run):
-    """SHEETS_TENANT_CODE 與 SHEETS_SPREADSHEET_ID 可用逗號列多家，依順序一對一配對。"""
+    """SHEETS_TENANT_CODE 可用逗號列多家。SHEETS_SPREADSHEET_ID 可依順序各給一份，
+    或只給一份讓多家共用（各寫一個分頁）。回傳 [(公司代碼, 試算表 ID, 是否共用)]。"""
     codes = [c.strip() for c in tenant_codes.split(",") if c.strip()]
     ids = [i.strip() for i in spreadsheet_ids.split(",") if i.strip()]
     if not codes:
@@ -102,10 +115,18 @@ def targets(tenant_codes, spreadsheet_ids, dry_run):
     if len(set(codes)) != len(codes):
         raise ValueError("SHEETS_TENANT_CODE lists the same tenant more than once.")
     if dry_run and not ids:
-        return [(code, "") for code in codes]
+        return [(code, "", False) for code in codes]
+    if len(ids) == 1:
+        return [(code, ids[0], len(codes) > 1) for code in codes]
     if len(ids) != len(codes):
-        raise ValueError("SHEETS_SPREADSHEET_ID must list one spreadsheet per tenant code, in the same order.")
-    return list(zip(codes, ids))
+        raise ValueError("SHEETS_SPREADSHEET_ID must list one spreadsheet, or one per tenant code in the same order.")
+    shared = len(set(ids)) != len(ids)
+    return [(code, sid, shared) for code, sid in zip(codes, ids)]
+
+
+def tab_name(rows, shared):
+    """共用一份試算表時，每家寫在「主管週報_公司名稱」分頁；各自一份時用「主管週報」。"""
+    return f"{TAB}_{rows[1][1]}" if shared else TAB
 
 
 def main():
@@ -119,7 +140,7 @@ def main():
                         os.environ.get("SHEETS_SPREADSHEET_ID", ""), args.dry_run)
         # 先驗證所有公司，全部通過才寫入，避免只寫了一部分
         reports = []
-        for code, spreadsheet_id in pairs:
+        for code, spreadsheet_id, shared in pairs:
             try:
                 rows = report_rows(
                     Path(os.environ.get("CASEMGR_DB", "")),
@@ -130,16 +151,16 @@ def main():
                 )
             except ValueError as exc:
                 raise ValueError(f"[{code}] {exc}") from None
-            reports.append((code, spreadsheet_id, rows))
-        for code, spreadsheet_id, rows in reports:
+            reports.append((code, spreadsheet_id, tab_name(rows, shared), rows))
+        for code, spreadsheet_id, tab, rows in reports:
             if args.dry_run:
-                print(f"[{code}] Report validated for {args.start} through {args.end} ({len(rows)} rows).")
+                print(f"[{code}] Report validated for {args.start} through {args.end} ({len(rows)} rows, tab {tab}).")
             else:
                 try:
-                    publish(spreadsheet_id, os.environ.get("SHEETS_ACCESS_TOKEN", ""), rows)
+                    publish(spreadsheet_id, os.environ.get("SHEETS_ACCESS_TOKEN", ""), rows, tab)
                 except ValueError as exc:
                     raise ValueError(f"[{code}] {exc}") from None
-                print(f"[{code}] Published weekly report for {args.start} through {args.end}.")
+                print(f"[{code}] Published weekly report for {args.start} through {args.end} to tab {tab}.")
     except (ValueError, OSError, sqlite3.Error) as exc:
         parser.exit(1, f"Weekly report sync failed: {exc}\n")
 
