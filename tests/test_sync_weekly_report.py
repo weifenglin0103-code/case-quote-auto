@@ -11,7 +11,7 @@ import pytest
 from casemgr.cases import seed_tenants
 from casemgr.config import load_config
 from casemgr.db import connect
-from scripts.sync_weekly_report import publish, report_rows
+from scripts.sync_weekly_report import publish, report_rows, targets
 
 
 def test_report_uses_selected_tenant_and_never_creates_missing_database(tmp_path):
@@ -61,3 +61,13 @@ def test_publish_explains_google_errors():
     with patch("scripts.sync_weekly_report.urlopen", side_effect=error):
         with pytest.raises(ValueError, match="HTTP 400: Unable to parse range.*tab named 主管週報"):
             publish("test_sheet", "test_token", [["指標", "數值"], ["新案件數", 1]])
+
+
+def test_targets_pair_tenants_with_spreadsheets_in_order():
+    assert targets("LY, NX,MQ", "a,b,c", False) == [("LY", "a"), ("NX", "b"), ("MQ", "c")]
+    assert targets("LY", "a", False) == [("LY", "a")]
+    assert targets("LY,NX", "", True) == [("LY", ""), ("NX", "")]
+    with pytest.raises(ValueError, match="one spreadsheet per tenant"):
+        targets("LY,NX", "a", False)
+    with pytest.raises(ValueError, match="more than once"):
+        targets("LY,LY", "a,b", False)
