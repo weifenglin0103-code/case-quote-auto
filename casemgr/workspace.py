@@ -232,33 +232,132 @@ elif page == "新增來源":
 # ---------- 需求確認與補件 ----------
 elif page == "需求確認與補件":
     case = case_picker("rq")
-    views = C.field_views(conn, CFG, TID, case["id"])
+    cid = case["id"]
+    views = C.field_views(conn, CFG, TID, cid)
+    BADGE = {"已確認": "✅ 已確認", "建議值": "🟡 建議值", "衝突": "🔴 衝突", "缺漏": "⚪ 缺漏"}
+
+    def show(value):
+        if value is None:
+            return ""
+        if isinstance(value, bool):
+            return "是" if value else "否"
+        if isinstance(value, list):
+            return "、".join(map(str, value))
+        return str(value)
+
+    flash = st.session_state.pop(f"rq_flash_{cid}", None)
+    if flash:
+        (st.success if flash[0] == "ok" else st.warning)(flash[1])
+
+    # ---- 總表：一眼看完每欄的值與依據，勾選沒有衝突的建議值一次確認 ----
+    counts = {k: sum(v.status == k for v in views) for k in BADGE}
+    st.subheader("需求總表")
+    st.caption(f"已確認 {counts['已確認']}、建議值 {counts['建議值']}、衝突 {counts['衝突']}、缺漏 {counts['缺漏']}。"
+               "勾選要採用的建議值後按確認，每欄會各自記在你的名下。"
+               "有衝突的欄位不能在這裡勾選，請到下方逐欄選值並填理由；約數預設不勾，看過原句再決定。")
+    rows = []
+    for v in views:
+        top = v.candidates[0] if v.candidates else None
+        rows.append({
+            "採用": v.status == "建議值" and not (top and top["approximate"]),
+            "欄位": v.field.label + ("＊" if v.field.required else ""),
+            "狀態": BADGE[v.status],
+            "值": ("／".join(dict.fromkeys(show(c["value"]) for c in v.candidates)) if v.status == "衝突"
+                  else show(v.confirmed if v.status == "已確認" else v.suggested)),
+            "依據": f"{top['kind']} {top['said_on']}" if top else (v.note if v.status != "缺漏" else ""),
+            "約數": "約" if top and top["approximate"] else "",
+            "原句": top["quote"] if top else "",
+        })
+    ver = st.session_state.get(f"rq_ver_{cid}", 0)
+    edited = st.data_editor(
+        pd.DataFrame(rows), hide_index=True, width="stretch", key=f"rq_table_{cid}_{ver}",
+        height=35 * (len(rows) + 1) + 3,   # 全部欄位一次顯示，不用在表格內捲動
+        disabled=["欄位", "狀態", "值", "依據", "約數", "原句"],
+        column_config={"採用": st.column_config.CheckboxColumn("採用", width="small"),
+                       "原句": st.column_config.TextColumn("原句", width="large")})
+    picked = [views[i] for i, on in enumerate(edited["採用"]) if on]
+    not_allowed = [v.field.label for v in picked if v.status != "建議值"]
+    if not_allowed:
+        st.warning("以下欄位不是建議值，不會在總表確認：" + "、".join(not_allowed))
+    allowed = [v for v in picked if v.status == "建議值"]
+    if st.button(f"確認勾選的 {len(allowed)} 個欄位", type="primary", disabled=not allowed, key=f"rq_batch_{cid}"):
+        try:
+            done, skipped = C.confirm_suggested(conn, CFG, TID, cid,
+                                                {v.field.code: v.suggested_candidate_id for v in allowed}, ACTOR)
+            msg = f"已確認 {len(done)} 個欄位：" + "、".join(done) if done else "沒有欄位被確認。"
+            if skipped:
+                msg += "\n\n未確認：" + "、".join(skipped)
+            st.session_state[f"rq_flash_{cid}"] = ("ok" if not skipped else "warn", msg)
+            st.session_state[f"rq_ver_{cid}"] = ver + 1
+            st.rerun()
+        except C.CaseError as e:
+            st.error(str(e))
+
+    # ---- 逐欄處理：衝突、缺漏、要改值或看所有來源 ----
+    st.subheader("逐欄處理")
+    st.caption("衝突要選採用哪個來源並填理由；也可以在這裡改值、補上缺漏或修改已確認的欄位。")
     for v in views:
         f = v.field
-        badge = {"已確認": "✅", "建議值": "🟡", "衝突": "🔴", "缺漏": "⚪"}[v.status]
-        title = f"{badge} {f.label}{'（必填）' if f.required else ''}：{v.status}"
-        if v.status == "已確認":
-            title += f" → {v.confirmed}"
+        current = v.confirmed if v.status == "已確認" else v.suggested
+        title = f"{BADGE[v.status]}｜{f.label}{'（必填）' if f.required else ''}"
+        if show(current):
+            title += f"：{show(current)}"
         with st.expander(title, expanded=v.status == "衝突"):
             if v.note:
                 st.caption(v.note)
             if v.candidates:
-                st.table(pd.DataFrame([{"值": c["value"], "來源": c["kind"], "編號": c["ref"], "日期": c["said_on"],
+                st.table(pd.DataFrame([{"值": show(c["value"]), "來源": c["kind"], "編號": c["ref"], "日期": c["said_on"],
                                         "約數": "是" if c["approximate"] else "", "原句": c["quote"]}
                                        for c in v.candidates]))
-            default = v.confirmed if v.status == "已確認" else v.suggested
-            raw = st.text_input("確認值（JSON 或文字）", value="" if default is None else json.dumps(default, ensure_ascii=False),
-                                key=f"cv_{f.code}")
-            reason = st.text_input("採用理由", key=f"cr_{f.code}")
-            if st.button("確認此欄位", key=f"cb_{f.code}"):
-                try:
-                    val = json.loads(raw)
-                except json.JSONDecodeError:
+            k = f"{cid}_{f.code}"
+            chosen_cid = v.suggested_candidate_id
+            value_set, val = False, None
+            if v.status == "衝突":
+                opts = v.candidates + [None]
+                pick = st.radio("採用哪個來源", opts, key=f"cpick_{k}",
+                                format_func=lambda c: "其他值（自行輸入）" if c is None else
+                                f"{show(c['value'])}　（{c['kind']} {c['said_on']}{'，約數' if c['approximate'] else ''}）")
+                if pick is not None:
+                    val, chosen_cid, value_set = pick["value"], pick["id"], True
+                else:
+                    chosen_cid = None
+            if not value_set:
+                label = "確認值" + (f"（{f.unit}）" if f.unit else "")
+                if f.type == "bool":
+                    choice = st.radio(label, ["是", "否"], horizontal=True, key=f"cv_{k}",
+                                      index=None if current is None else (0 if current else 1))
+                    val = None if choice is None else choice == "是"
+                elif f.type == "enum" and f.options:
+                    opts = list(f.options) + ([current] if current not in (None, *f.options) else [])
+                    val = st.selectbox(label, opts, key=f"cv_{k}",
+                                       index=opts.index(current) if current in opts else None)
+                elif f.type == "multi" and f.options:
+                    cur = current if isinstance(current, list) else []
+                    opts = list(f.options) + [x for x in cur if x not in f.options]
+                    val = st.multiselect(label, opts, default=cur, key=f"cv_{k}")
+                else:
+                    raw = st.text_input(label + ("（YYYY-MM-DD）" if f.type == "date" else ""),
+                                        value=show(current), key=f"cv_{k}").strip()
                     val = raw
-                if f.type == "text" or f.type == "email" or f.type == "date" or f.type == "enum":
-                    val = str(val)
+                    if f.type == "number" and raw:
+                        try:
+                            val = float(raw.replace(",", ""))
+                            val = int(val) if val.is_integer() else val
+                        except ValueError:
+                            val = None
+                            st.error(f"{f.label} 要填數字")
+                if val != current:
+                    chosen_cid = None   # 自行改值，不連到原候選值
+            reason = st.text_input("採用理由" + ("（衝突必填）" if v.status == "衝突" else ""), key=f"cr_{k}")
+            if st.button("確認此欄位", key=f"cb_{k}"):
                 try:
-                    C.confirm_field(conn, CFG, TID, case["id"], f.code, val, ACTOR, reason, v.suggested_candidate_id)
+                    if v.status == "衝突" and not reason.strip():
+                        raise C.CaseError("有衝突的欄位要填採用理由")
+                    if val is None or val == "" or val == []:
+                        raise C.CaseError("請先填入或選擇要確認的值")
+                    C.confirm_field(conn, CFG, TID, cid, f.code, val, ACTOR, reason, chosen_cid)
+                    st.session_state[f"rq_flash_{cid}"] = ("ok", f"已確認「{f.label}」：{show(val)}")
+                    st.session_state[f"rq_ver_{cid}"] = ver + 1
                     st.rerun()
                 except C.CaseError as e:
                     st.error(str(e))
@@ -305,8 +404,13 @@ elif page == "需求確認與補件":
 
     st.subheader("階段推進")
     st.write(f"目前階段：**{case['stage']}**")
+    if case["stage"] == C.LOST:
+        st.caption("此案已結為未成交，不能再推進。")
+        st.stop()
     c1, c2 = st.columns(2)
-    to = c1.selectbox("推進到", C.STAGES[1:] + [C.LOST])
+    nxt = C.STAGES[C.STAGES.index(case["stage"]) + 1:C.STAGES.index(case["stage"]) + 2] if case["stage"] in C.STAGES else []
+    to = c1.selectbox("推進到", nxt + [C.LOST], key=f"stage_to_{case['id']}",
+                      help="階段只能依序往下一階推進，任何時候都可以結為未成交（需填原因）。")
     why = c2.text_input("原因／依據")
     if st.button("推進"):
         try:
