@@ -297,6 +297,33 @@ def confirm_field(conn, cfg: Config, tenant_id: int, case_id: int, field: str, v
     conn.commit()
 
 
+BATCH_REASON = "總表勾選，採用系統建議值"
+
+
+def confirm_suggested(conn, cfg: Config, tenant_id: int, case_id: int, picks: dict[str, Optional[int]],
+                      actor: str) -> tuple[list[str], list[str]]:
+    """總表一次確認多個欄位：只採用沒有衝突的建議值，每欄照樣各記一筆確認紀錄。
+
+    picks 是 {欄位代碼: 畫面上看到的建議候選值 id}。送出時重新比對：欄位已變成衝突、已確認、
+    沒有建議值，或建議值跟畫面上看到的不同（期間有人新增來源），都不確認，回傳在 skipped
+    讓業務逐欄處理（逐字稿 [01:17][01:28]：資料打架要業務確認，不默默選）。
+    """
+    views = {v.field.code: v for v in field_views(conn, cfg, tenant_id, case_id)}
+    done, skipped = [], []
+    for code, seen_cid in picks.items():
+        v = views.get(code)
+        if v is None:
+            raise CaseError(f"未知欄位：{code}")
+        if v.status != "建議值" or v.suggested_candidate_id != seen_cid:
+            reason = {"衝突": "有衝突，請逐欄選值並填理由", "已確認": "已確認過",
+                      "缺漏": "沒有可採用的值"}.get(v.status, "建議值已變動，請重新檢查")
+            skipped.append(f"{v.field.label}（{reason}）")
+            continue
+        confirm_field(conn, cfg, tenant_id, case_id, code, v.suggested, actor, BATCH_REASON, seen_cid)
+        done.append(v.field.label)
+    return done, skipped
+
+
 def _validate_value(f: FieldDef, value: Any) -> None:
     if not _is_filled(value, f.type):
         return
