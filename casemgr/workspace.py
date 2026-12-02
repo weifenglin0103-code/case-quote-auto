@@ -112,8 +112,12 @@ def case_picker(key):
         st.info("此公司尚無案件，請先到「新增來源」建立。")
         st.button("登錄一筆新詢價", on_click=open_page, args=("新增來源",), type="primary")
         st.stop()
-    return st.selectbox("案件", rows, key=key,
+    ids = [r["id"] for r in rows]
+    last = st.session_state.get("picked_case_id")
+    case = st.selectbox("案件", rows, key=key, index=ids.index(last) if last in ids else 0,
                         format_func=lambda r: f"{r['case_no']}　{r['company_name']}　[{r['stage']}]")
+    st.session_state["picked_case_id"] = case["id"]   # 換頁時保留同一個案件
+    return case
 
 
 # ---------- 案件總覽 ----------
@@ -370,12 +374,17 @@ elif page == "報價試算":
             except C.CaseError as e:
                 st.error(str(e))
     except PricingError as e:
-        st.warning(f"試算被阻擋：{e}")
+        if seed_key in st.session_state:
+            st.warning(f"試算被阻擋：{e}")
+        else:
+            st.info("請先按上方「依已確認需求帶入計價項目」，或在表格手動輸入計價項目金額。")
     qs = conn.execute("SELECT version, quote_date, price_ex_tax, total_incl_tax, margin, required_roles, status"
                       " FROM quotes WHERE case_id=? ORDER BY version DESC", (case["id"],)).fetchall()
     if qs:
         st.subheader("報價版本")
-        st.dataframe(pd.DataFrame([dict(r) for r in qs]), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame([dict(r) for r in qs]).rename(columns={
+            "version": "版本", "quote_date": "報價日", "price_ex_tax": "未稅", "total_incl_tax": "含稅",
+            "margin": "毛利率", "required_roles": "需核准", "status": "狀態"}), hide_index=True, use_container_width=True)
 
 # ---------- 核准與寄送 ----------
 elif page == "核准與寄送":
@@ -392,7 +401,8 @@ elif page == "核准與寄送":
             st.write(f"毛利率 {float(q['margin']):.2%}，底價 {q['floor_ex_tax']:,}，含稅 {q['total_incl_tax']:,}，需核准：{roles}")
             appr = conn.execute("SELECT role, approver, decision, note, at FROM approvals WHERE quote_id=?", (q["id"],)).fetchall()
             if appr:
-                st.table(pd.DataFrame([dict(a) for a in appr]))
+                st.table(pd.DataFrame([dict(a) for a in appr]).rename(columns={
+                    "role": "關卡", "approver": "核准人", "decision": "決定", "note": "意見", "at": "時間"}))
             if q["status"] in ("待送核", "待加簽"):
                 stage = pending_role(conn, q)
                 need = approver_role_for(conn, TID, q, stage)
@@ -418,7 +428,7 @@ elif page == "核准與寄送":
                 probs = sendable_problems(conn, TID, q["id"])
                 if probs:
                     st.error("寄送前檢查未通過：" + "；".join(probs))
-                elif st.button("寄出報價", key=f"s{q['id']}"):
+                elif st.button("寄出報價", key=f"s{q['id']}", type="primary"):
                     try:
                         r = send_quote(conn, CFG, MAIL, TID, q["id"], today, ACTOR)
                         if r["status"] == PREVIEW:
@@ -428,10 +438,12 @@ elif page == "核准與寄送":
                     except C.CaseError as e:
                         st.error(str(e))
     st.subheader("寄送紀錄")
-    ob = conn.execute("SELECT o.id, o.at, c.case_no, o.send_type, o.doc_version, o.to_addr, o.delivered_to, o.status, o.error"
+    ob = conn.execute("SELECT o.id, o.at, c.case_no, o.send_type, o.status, o.doc_version, o.to_addr, o.delivered_to, o.error"
                       " FROM outbox o LEFT JOIN cases c ON c.id=o.case_id WHERE o.tenant_id=? ORDER BY o.id DESC", (TID,)).fetchall()
     if ob:
-        st.dataframe(pd.DataFrame([dict(r) for r in ob]), hide_index=True, use_container_width=True)
+        st.dataframe(pd.DataFrame([dict(r) for r in ob]).rename(columns={
+            "id": "編號", "at": "時間", "case_no": "案號", "send_type": "類型", "status": "狀態", "doc_version": "版本",
+            "to_addr": "收件人", "delivered_to": "實際投遞", "error": "錯誤"}), hide_index=True, use_container_width=True)
     for o in [r for r in ob if r["status"] in ("結果不明", "寄送中")]:
         with st.expander(f"人工核對寄送 #{o['id']}（{o['send_type']} {o['doc_version']}）"):
             note = st.text_input("核對說明", key=f"un{o['id']}")
@@ -650,10 +662,12 @@ elif page == "主管週報":
         except C.CaseError as e:
             st.error(str(e))
     st.subheader("週報明細")
-    st.components.v1.html(html, height=700, scrolling=True)
+    st.components.v1.html(html, height=1800, scrolling=True)
 
 # ---------- 異動紀錄 ----------
 else:
     ev = conn.execute("SELECT e.at, c.case_no, e.kind, e.actor, e.detail FROM events e LEFT JOIN cases c ON c.id=e.case_id"
                       " WHERE e.tenant_id=? ORDER BY e.id DESC LIMIT 500", (TID,)).fetchall()
-    st.dataframe(pd.DataFrame([dict(r) for r in ev]), hide_index=True, use_container_width=True)
+    st.dataframe(pd.DataFrame([dict(r) for r in ev], columns=["at", "case_no", "kind", "actor", "detail"]).rename(columns={
+        "at": "時間", "case_no": "案號", "kind": "動作", "actor": "操作人", "detail": "內容"}),
+        hide_index=True, use_container_width=True)
